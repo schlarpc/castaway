@@ -162,6 +162,11 @@ plist = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
+# wpa_supplicant's fourth control surface. The MICE beacon attribute (#194) is a WPS
+# attribute *inside* the WSC element the daemon builds itself, and `WPSVendorExtensions`
+# on `fi.w1.wpa_supplicant1.Group` is the only interface that reaches it — the control
+# socket has no equivalent command. Linux-only, and pure Rust: no libdbus.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # --- tls ---
 # `ring` everywhere, explicitly: it is the backend that already cross-compiles for the

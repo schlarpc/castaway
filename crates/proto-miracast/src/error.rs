@@ -70,6 +70,16 @@ pub enum MiracastError {
     /// The platform backend could not bring up a Wi-Fi Direct group.
     #[error("wi-fi direct backend: {0}")]
     Backend(String),
+
+    /// wpa_supplicant's D-Bus surface refused, or is not there at all.
+    ///
+    /// Its own variant rather than [`Self::Backend`] because the two fail independently
+    /// and a caller wants to say so differently: when this one fails the group is up and
+    /// the sink works, and what is missing is the beacon attribute that tells a *Windows*
+    /// source the infrastructure path is on offer ([MS-MICE] §3.1.3). The commonest cause
+    /// is a daemon started without `-u`.
+    #[error("wpa_supplicant d-bus: {0}")]
+    SupplicantDbus(String),
 }
 
 /// Failures parsing a `wfd_*` parameter.

@@ -2064,6 +2064,18 @@ fn spawn_miracast(
         // formed a group, or the panel would behave differently depending on how it was
         // found.
         let mice_caps = caps.clone();
+        // The beacon half of MICE (#194). A source reads this *before* anything else —
+        // without it Windows falls back to standard Miracast and never looks for the
+        // mDNS record or the 7250 listener below. The host name is the same label the
+        // mDNS responder publishes, because that is the name the source will resolve.
+        let mice_beacon =
+            config
+                .miracast
+                .infrastructure
+                .then(|| proto_miracast::MiceAdvertisement {
+                    host_name: MDNS_HOST.to_owned(),
+                    capability: proto_miracast::Capability::insecure(),
+                });
         let backend = Arc::new(proto_miracast::LinuxMiracastBackend::new(
             proto_miracast::P2pConfig {
                 control_dir: config.miracast.control_dir.clone().into(),
@@ -2072,6 +2084,7 @@ fn spawn_miracast(
                 freq_mhz: config.miracast.freq_mhz,
                 max_throughput_mbps: config.miracast.max_throughput_mbps,
                 group,
+                mice: mice_beacon,
             },
             caps,
         ));

@@ -1676,8 +1676,46 @@
               '';
 
               # castaway itself runs unprivileged; membership in this group is what lets
-              # it reach the wpa_supplicant control sockets.
-              users.groups.castaway-p2p = lib.mkIf miracastEnabled { };
+              # it reach the wpa_supplicant control sockets — and, since the MICE beacon
+              # attribute goes in over D-Bus (#194), the daemon's bus name too.
+              #
+              # `members` rather than `SupplementaryGroups` alone: the unit already has
+              # the group, but dbus-daemon does not ask the *process* what groups it
+              # holds. It asks NSS what groups the connecting *user* is in
+              # (`_dbus_unix_groups_from_uid` → `getgrouplist`), so a supplementary group
+              # granted only by systemd is invisible to the bus policy. Listing the unit's
+              # DynamicUser name here puts it in /etc/group, which is what dbus reads.
+              users.groups.castaway-p2p = lib.mkIf miracastEnabled { members = [ "castaway" ]; };
+
+              # The bus the beacon attribute travels on. wpa_supplicant ships a policy
+              # granting root and `wpa_supplicant`; this adds the one group castaway is
+              # in, so the grant is the same shape as the control-socket one rather than
+              # a new privilege for every local user.
+              services.dbus = lib.mkIf miracastEnabled {
+                enable = true;
+                packages = [
+                  pkgs.wpa_supplicant
+                  (pkgs.writeTextFile {
+                    name = "castaway-wpa_supplicant-dbus-policy";
+                    destination = "/share/dbus-1/system.d/castaway-wpa_supplicant.conf";
+                    text = ''
+                      <!DOCTYPE busconfig PUBLIC
+                       "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+                       "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+                      <busconfig>
+                        <policy group="castaway-p2p">
+                          <allow send_destination="fi.w1.wpa_supplicant1"/>
+                          <allow send_interface="fi.w1.wpa_supplicant1"/>
+                          <allow send_interface="fi.w1.wpa_supplicant1.Group"/>
+                          <allow send_interface="fi.w1.wpa_supplicant1.Interface.P2PDevice"/>
+                          <allow send_interface="org.freedesktop.DBus.Properties"/>
+                          <allow receive_sender="fi.w1.wpa_supplicant1" receive_type="signal"/>
+                        </policy>
+                      </busconfig>
+                    '';
+                  })
+                ];
+              };
 
               # The dedicated supplicant for the Miracast radio. Not networking.wireless
               # and not NetworkManager: a sink must create an autonomous P2P group, which
@@ -1689,13 +1727,25 @@
                 # so the unit follows the device when systemd knows it and otherwise
                 # retries forever — an appliance's radio coming up late must not strand
                 # the sink until a reboot.
-                after = [ "sys-subsystem-net-devices-${miracastInterface}.device" ];
+                #
+                # The bus is the other way round: `-u` below is how the MICE attribute
+                # reaches the beacon, and a daemon that starts without a bus keeps its
+                # control socket and silently loses that attribute — exactly the failure
+                # this path exists to end — so dbus is required, not merely wanted.
+                after = [ "sys-subsystem-net-devices-${miracastInterface}.device" "dbus.service" ];
                 wants = [ "sys-subsystem-net-devices-${miracastInterface}.device" ];
+                requires = [ "dbus.service" ];
                 unitConfig.StartLimitIntervalSec = 0;
                 serviceConfig = {
+                  # `-u` is not optional here. The control socket cannot carry a WPS
+                  # vendor extension, so the MICE capability attribute ([MS-MICE]
+                  # §3.1.3, #194) goes in through `fi.w1.wpa_supplicant1.Group`'s
+                  # `WPSVendorExtensions` property — and without `-u` the daemon is not
+                  # on the bus at all. Everything else still works; Windows just never
+                  # learns the infrastructure path is on offer.
                   ExecStart =
                     "${lib.getExe' pkgs.wpa_supplicant "wpa_supplicant"} "
-                    + "-i ${miracastInterface} -D nl80211 -c ${miracastWpaConf}";
+                    + "-u -i ${miracastInterface} -D nl80211 -c ${miracastWpaConf}";
                   Restart = "on-failure";
                   RestartSec = 2;
                 };

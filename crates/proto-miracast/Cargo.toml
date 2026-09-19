@@ -19,6 +19,11 @@ sha2.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "rt", "macros", "sync", "time", "fs"] }
 
+# The Linux backend only: the MICE beacon attribute goes in over D-Bus because
+# wpa_supplicant's control socket cannot carry it. See `supplicant_dbus`.
+[target.'cfg(unix)'.dependencies]
+zbus.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread", "macros", "sync", "time"] }
 

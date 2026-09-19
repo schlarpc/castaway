@@ -616,5 +616,54 @@ pkgs.testers.runNixOSTest {
             "journalctl -u castaway --no-pager | grep -q 'the WFD session ended in error'"
         )
         print(machine.succeed("cat /tmp/wfd-source.log"))
+
+    with subtest("the MICE capability is in the beacon, not just in the encoder"):
+        # #194: `mice::vendor_extension()` reproduced [MS-MICE] §4's hexdump byte for
+        # byte and had no caller for a month, so the attribute existed everywhere except
+        # on the air. The cost of that is total and silent — per §3.1.3 a source that
+        # does not see capability bit 0 "MUST fall back to using standard Miracast", so
+        # the mDNS record and the 7250 listener are never even looked for.
+        #
+        # It goes in over D-Bus because no control-socket command reaches inside the WSC
+        # element (`supplicant_dbus`), which is a second daemon surface and a second way
+        # to be silently absent: a supplicant without `-u`, or a bus policy that does not
+        # cover us, fails here and nowhere else.
+        machine.wait_until_succeeds(
+            "journalctl -u castaway --no-pager "
+            "| grep -q 'Miracast over Infrastructure advertised in the beacon'",
+            timeout=60,
+        )
+        # Read it back off the radio rather than out of the log. Scan results merge
+        # beacons and probe responses, which is what [MS-MICE] §1.3 asks for ("Beacon
+        # and Probe Response frames") — so this proves the attribute reached a second
+        # radio, not which of the two frames carried it. `p2p_find` leaves the device
+        # scanning on its own terms; stop it so the scan below is ours.
+        machine.succeed(f"{wcli} p2p_stop_find")
+        bssid = machine.wait_until_succeeds(
+            f"{wcli} scan > /dev/null; "
+            f"{wcli} scan_results | awk '/DIRECT-/ {{print $1; exit}}' | grep .",
+            timeout=90,
+        ).strip()
+        ies = one(
+            r"\bie=([0-9a-f]+)",
+            machine.wait_until_succeeds(f"{wcli} bss {bssid} | grep -m1 '^ie='", timeout=30),
+        ).group(1)
+        # The spec's own layout, with our values: attribute 0x1049, the vendor id
+        # [MS-MICE] §2.2.8 fixes, Capability 0x05 (MICE on, no encryption, version 1, no
+        # PIN — exactly what `Capability::insecure` advertises because it is exactly what
+        # this sink will serve), and the *unqualified* host name, which is the label the
+        # source resolves afterwards.
+        host_name = "castaway"
+        expected = (
+            "1049"
+            + f"{3 + 5 + 4 + len(host_name):04x}"
+            + "000137"
+            + "2001000105"
+            + f"2002{len(host_name):04x}"
+            + host_name.encode().hex()
+        )
+        assert expected in ies, (
+            f"the beacon carries no MICE vendor extension; looked for {expected} in:\n{ies}"
+        )
   '';
 }

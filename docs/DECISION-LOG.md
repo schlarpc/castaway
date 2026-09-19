@@ -609,11 +609,26 @@ What was deferred with eyes open, and has since been built: Miracast-over-Infras
 the driver question, and it was only worth building once a group formed. It landed in
 `786a706` (#166): the control protocol, the `_display._tcp` registration, the 7250 listener
 and the `SOURCE_READY` hand-off. The reasoning above is why the **beacon** half still
-matters — and that half is the one piece that did *not* land. `mice::vendor_extension()`
-reproduces [MS-MICE] §4's hexdump byte for byte and has no non-test caller, so nothing
-installs the WSC vendor extension into our beacons. Per §3.1.3 a source that does not see it
-"MUST fall back to using standard Miracast", i.e. straight back into the driver question
-MICE exists to escape. See #45 and #17 for the radio, and `docs/test-matrix.md` §4.6.
+matters, and for a month it was the one piece that did *not* land:
+`mice::vendor_extension()` reproduced [MS-MICE] §4's hexdump byte for byte and had no
+non-test caller, so nothing installed the WSC vendor extension into our beacons — and per
+§3.1.3 a source that does not see it "MUST fall back to using standard Miracast", i.e.
+straight back into the driver question MICE exists to escape.
+
+It landed as #194. What made it not-obvious is worth keeping: the WFD IE is a whole
+information element and `WFD_SUBELEM_SET` takes our bytes verbatim, but this one is an
+attribute *inside* the WSC element wpa_supplicant assembles itself, and no control-socket
+command reaches in. The near-miss is `wps_vendor_ext_m1`, the only similarly spelled knob,
+which rides in WPS message M1 during enrolment and never appears in a beacon. The one
+interface that does reach it is D-Bus: `WPSVendorExtensions` on
+`fi.w1.wpa_supplicant1.Group`, whose setter writes `hapd->conf->wps_vendor_ext[]` and calls
+`hostapd_update_wps()`, so a group already on the air re-emits immediately — and those
+buffers reach both frames [MS-MICE] §1.3 names through `wps_build_vendor_ext()`, which
+`wps_set_ie()` calls once for the Beacon IE and again for the Probe Response IE. That is a
+*fourth* wpa_supplicant control surface (`supplicant_dbus`), and it costs the deployment a
+`-u` and a bus policy; a daemon without either keeps working as an ordinary Wi-Fi Direct
+sink and logs what it could not advertise. See #45 and #17 for the radio, and
+`docs/test-matrix.md` §4.6.
 
 ### D36 — The browser runtime: Electron over CEF, gated on one spike
 The browser stopped being an implementation detail the moment G56 became intent. Hosting

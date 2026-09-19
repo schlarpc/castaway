@@ -323,6 +323,31 @@ pub struct P2pConfig {
     /// The group interface's subnet — must match whatever assigns the interface its
     /// address and serves DHCP on it (the NixOS module does both from the same value).
     pub group: GroupSubnet,
+    /// What to say in the beacon about Miracast over Infrastructure, or `None` to say
+    /// nothing and be an ordinary Wi-Fi Direct sink.
+    ///
+    /// Paired with the `_display._tcp` registration and the 7250 listener
+    /// ([`crate::actor::MiceService`]): a source needs all three, and this is the one a
+    /// *Windows* source reads first.
+    pub mice: Option<MiceAdvertisement>,
+}
+
+/// What Miracast over Infrastructure adds to the beacon.
+///
+/// Separate from [`crate::actor::MiceService`] — which is the same feature's mDNS and
+/// control-channel half — because the two go in through different surfaces and either can
+/// fail on its own: this one needs a D-Bus-enabled daemon, that one needs the shared mDNS
+/// responder.
+#[derive(Debug, Clone)]
+pub struct MiceAdvertisement {
+    /// The **unqualified** host name a source resolves after reading the beacon
+    /// ([MS-MICE] §2.2.8.2). Must be the name the box actually answers to — ours is the
+    /// same label the mDNS responder publishes, so `castaway` resolves as
+    /// `castaway.local`.
+    pub host_name: String,
+    /// What the sink admits to. Bounded by what it will actually serve: the secured flows
+    /// are refused rather than half-answered, so they are not advertised.
+    pub capability: crate::mice::Capability,
 }
 
 /// The subnet the NixOS module configures, as a compile-checked default.
@@ -345,6 +370,7 @@ impl Default for P2pConfig {
             // What MiracleCast and lazycast advertise, and what shipping senders accept.
             max_throughput_mbps: 200,
             group: default_group_subnet(),
+            mice: None,
         }
     }
 }
@@ -643,12 +669,52 @@ impl castaway_core::MiracastBackend for LinuxMiracastBackend {
 }
 
 impl LinuxMiracastBackend {
+    /// Put the MICE capability into the group's beacons and probe responses.
+    ///
+    /// Runs on every group start, not once at bring-up: the property lives on the *group*
+    /// object, which does not exist until the group does, and a group that restarts comes
+    /// back with an empty vendor-extension list.
+    ///
+    /// Not fatal, deliberately. Everything else about the sink works without it — it is
+    /// still discoverable, still forms a group, still mirrors — and what is lost is the
+    /// infrastructure path a Windows source would have preferred. A receiver that refused
+    /// to come up because one advertisement was missing would trade a working Wi-Fi
+    /// Direct sink for no sink at all (#194).
+    async fn install_mice_beacon(&self, iface: &str) {
+        let Some(mice) = &self.config.mice else {
+            return;
+        };
+        let extension = match crate::mice::vendor_extension(mice.capability, &mice.host_name) {
+            Ok(extension) => extension,
+            Err(e) => {
+                // A host name we cannot encode is a configuration mistake, and the only
+                // place it can be noticed is here.
+                warn!(error = %e, host_name = %mice.host_name,
+                      "not advertising Miracast over Infrastructure");
+                return;
+            }
+        };
+        match crate::supplicant_dbus::install_wps_vendor_extension(iface, &extension).await {
+            Ok(()) => info!(
+                iface,
+                host_name = %mice.host_name,
+                "Miracast over Infrastructure advertised in the beacon"
+            ),
+            Err(e) => warn!(
+                iface, error = %e,
+                "could not install the MICE vendor extension; a Windows source will fall \
+                 back to Wi-Fi Direct"
+            ),
+        }
+    }
+
     /// Open and subscribe the just-started group interface's own control socket.
     ///
     /// Infallible by design: the group is already up, and a backend that tore it down
     /// because a *second* socket to the same daemon failed would turn a permissions
     /// mistake into a dead radio. What is lost without it is logged, not guessed at.
     async fn attach_group(&self, iface: String) -> GroupControl {
+        self.install_mice_beacon(&iface).await;
         match WpaControl::connect(&self.config.control_dir, &iface).await {
             Ok(group_control) => {
                 if let Err(e) = group_control.require(WpaCommand::Attach).await {

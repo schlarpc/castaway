@@ -615,7 +615,7 @@ also unchanged: `dial-vm` runs the code but asserts none of it.
 |---|---|---|---|
 | WFD IE encode/decode | **T0** | `ie.rs` — MiracleCast/lazycast/sigma-dut blobs round-trip | fixtures are transcribed hex, not captured. **No `.pcap` exists anywhere in the tree** |
 | WFD IE on the air | **T2** | `miracast-vm`: `wpa_cli p2p_peer` shows the name and `1c44` (=7236) | only Device Information is checked on-air; the UIBC/Extended Capability bit is not |
-| MICE WSC vendor extension (`0x1049`) | **T0 encode, NOT WIRED** | `mice.rs` reproduces the spec hexdump | **`vendor_extension()` has no non-test caller.** Per [MS-MICE] §3.1.3 Windows "MUST fall back to standard Miracast" without it. **#166 is closed with an empty body** |
+| MICE WSC vendor extension (`0x1049`) | T0+**T2** | `mice.rs` reproduces the spec hexdump; `backend_linux.rs::install_mice_beacon` installs it over D-Bus at every group start, and `miracast-vm` reads it back out of the sender's own scan (`bss <bssid>` → `ie=`) as `1049…2001000105` plus the host name | the host name is asserted, but nothing resolves it — no test turns the advertised name back into an address, which is the next thing a real source does |
 | P2P group formation, WPS PBC | T0+**T2** | `p2p.rs`; VM subtests 1–3 | GO **negotiation** is deliberately absent (D35), so a source that insists on negotiating — Windows, intent 14 — is untested. The VM sender is wpa_supplicant talking to wpa_supplicant |
 | DHCP lease | **T2** | real `udhcpc` takes a lease | **`EmitRouter=false`/`EmitDNS=false` never asserted** — "the phone loses its internet during the cast" would pass |
 | Peer resolution by neighbour sweep | T0+**T2** | `backend_linux.rs`; VM deliberately never pings from the sender | sweep datagrams themselves never asserted |
@@ -630,7 +630,7 @@ also unchanged: `dial-vm` runs the code but asserts none of it.
 | UIBC back-channel (the socket half) | **NONE** | — | `actor.rs::open_uibc` — dial, timeout, writer task — has **no test at any tier**. Exactly the surface **#125** was filed about; the fix shipped with no regression test |
 | HDCP | T0 advertise / NONE | `params.rs` | a source sending `HDCP2.1 port=N` in M4 is **ignored entirely** — we would proceed and decode ciphertext |
 | Session availability withdrawal | **T0 encode, NOT WIRED** | `ie.rs::a_busy_sink_withdraws_itself_from_every_picker` | **`busy()` has no non-test caller.** A second source sees an available sink and joins a busy one |
-| MICE mDNS `_display._tcp` | **NONE** | declared in `advertisements()` | no test constructs `with_mice()`; `miracast-vm` has zero MICE assertions **even though `infrastructure` defaults to `true` and the listener is running there** |
+| MICE mDNS `_display._tcp` | **NONE** | declared in `advertisements()` | no test constructs `with_mice()`. `miracast-vm` now asserts the *beacon* half but still browses for nothing: the record and the 7250 listener are running there and unexamined |
 | MICE codec + PIN hash + DTLS refusal | **T0**+T1 | `mice.rs` vs the spec's own hexdumps; `tests/mice_control.rs` over real sockets | `mice_actor::{bind,serve,serve_one}` is **never invoked by any test** — the T1 test reimplements the handoff in miniature and says so |
 | Concurrent STA uplink + P2P GO | **NONE / T4** | — | the VM's `wlan0` is associated to nothing; hwsim imposes no interface-combination limits |
 | Driver capability check | **T4, not built** | — | needs a netlink dependency the workspace does not have (#17) |
