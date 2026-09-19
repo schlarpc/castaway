@@ -2613,7 +2613,10 @@ supported)` (driver EOPNOTSUPP — try `p2p_no_group_iface=1`); `P2P: Failed to 
 * **Miracast-over-Infrastructure (§1.10) is the escape hatch.** It needs no P2P data path at all —
   mDNS, a TCP listener on 7250, and an RTSP client. Windows 10 v1703+ *prefers* it. It still
   requires the sink to beacon a WSC Vendor Extension so Windows knows to try, but that is
-  advertisement work, not group-formation work.
+  advertisement work, not group-formation work. Budget an afternoon for it anyway: unlike
+  the WFD IE, that attribute lives *inside* the WSC element wpa_supplicant builds itself,
+  so the control socket cannot carry it and it goes in over D-Bus
+  (`WPSVendorExtensions` on `fi.w1.wpa_supplicant1.Group` — D35, #194).
 
 > **Sequencing recommendation.** Build the protocol core (§2–§5) first against fixtures, then MICE,
 > then Wi-Fi Direct. MICE gets a working Windows demo with the least hardware risk, and the RTSP
@@ -2621,11 +2624,14 @@ supported)` (driver EOPNOTSUPP — try `p2p_no_group_iface=1`); `P2P: Failed to 
 
 ### 7.7 Can a third-party app be a Miracast sink on Windows?
 
-This is the load-bearing question for the deploy target, and the answer — **measured on the
-AX211 deploy box on 2026-08-01, not reasoned about** — is **no, by all three paths**. Path (c)
-was the hope and it is refused by the platform; the run and its numbers are in
-`crates/proto-miracast/examples/wfd-probe.rs` and under (c) below. Three candidate paths, in
-order of how much we'd own:
+This is the load-bearing question for the deploy target, and the answer changed on 2026-09-18.
+Three paths were tried and all three are dead — but the *reason* (c) died turned out to be far
+narrower than it looked, and reading the code that killed it produced a fourth path that
+**works**: an unelevated, unpackaged process can put the WFD IE on the air, because it does not
+write the IE itself. Paths (a)–(c) are the 2026-08-01 measurement on the AX211 deploy box
+(`crates/proto-miracast/examples/wfd-probe.rs`); path (d) is the disassembly of `wlansvc.dll`
+and `WiFiDisplay.dll` on that same box plus the run that confirmed it
+(`examples/wfd-sink-provider.rs`). In order of how much we'd own:
 
 **(a) `WFDStartDisplaySink` — dead.** The Win32 native-WiFi function does exactly what we want:
 *"Makes the PC discoverable / Sets the P2P device info / **Sets the Miracast IEs on all Wi-Fi
@@ -2690,15 +2696,113 @@ own P2P/WPS stack. A Miracast sink is *defined* by beaconing the WFD IE under `5
 `0x0A` (§2.1), so we can build the group and we can inject information elements, but never the one
 that makes us a sink. `--no-go` aborts identically, so group ownership is not the trigger.
 
-Two things the spike did **not** establish, both moot for the WFD OUI because it is refused before
-it can be transmitted at all: whether package identity (MSIX) lifts the reservation — untested,
-and the difference between a capability check and a blanket reservation matters if anyone retries
-this; and whether an accepted IE truly reaches the air, since the alt-OUI group never showed a
-`DIRECT-` SSID when scanned from a second machine.
+The spike left two things open. One is now **closed negatively**: package identity (MSIX) would
+not have helped — see (d) for the code, which reads a length and a byte pointer and nothing
+else. The other stands: whether an accepted IE truly reaches the air was never confirmed, since
+the alt-OUI group never showed a `DIRECT-` SSID when scanned from a second machine.
 
-**So Miracast is Linux-only for this project**, and the deploy story changes accordingly (#17).
-The `MiracastBackend` trait keeps its purpose — it is what stops the Linux backend leaking into
-the portable core — but Windows has no honest impl behind it to write.
+**(d) Ask the provider that is allowed to spell it — measured, and it works.** Decompiled 2026-09-18 from
+`wlansvc.dll` and `WiFiDisplay.dll` on the deploy box with Microsoft's public PDBs. The chain
+that refuses (c) is specific, and the specificity is the crack:
+
+* `WiFiDirectAdvertisement::StartAdvertisement` calls `wlanapi!WlanLowPrivNotifyVsIeProviderInt`
+  with a **hard-coded** provider GUID `{4D50EE01-EEE0-4E5D-9A41-2F5F32044192}`.
+* That provider, `wlansvc!WfdDeviceApiIeProvider`, validates: `ValidateAdvertisementIes`
+  (`wlansvc+0x1c8d88`, `wfddeviceapiieproviderimpl.cpp:147`) walks the IE list and throws
+  `ERROR_INVALID_DATA` (13) with the string *"Rejecting IE due to WFA or MSFT OUI."* against a
+  literal table at RVA `0x2b1cc0`: `50 6f 9a 00 | 00 50 f2 00`. **Its only inputs are a length
+  and a byte pointer** — no token, no package identity, no capability, no registry value, in it
+  or in either of its callers. That is why (c) is dead and why MSIX would not have saved it. It
+  also explains the spike's "`Aborted` carrying `WiFiDirectError::Success`": `Publisher::Start`
+  catches the failure and resets the HRESULT.
+* But `RpcWlanNotifyVsIeProvider{,Ex,LowPriv}` take the **provider GUID from the caller**, and
+  `VsIeProviderManagerNotifyProvider` dispatches on it with no check of who is calling.
+  `ValidateAdvertisementIes` exists only inside that one provider. Four are registered under
+  `HKLM\SYSTEM\CCS\Services\WlanSvc\Parameters\VendorSpecificIEProviders`, and the Miracast one
+  is `{B7D94B4D-5DB1-4E70-B5C3-DD003EEEBE66}` → `WiFiDisplay.dll`.
+* `WiFiDisplay.dll!MiracastIeProviderNotify` does not take IE bytes at all. It takes a
+  **command**: 0 EnableMiracast, 1 Disable, 2 NotifySessionEstablishment, **3 SetSinkMode**,
+  4 InfraCast-IE. `CMiracastIeManager::EnableMiracast` and `SetSinkMode` contain no policy,
+  token or capability check; they mutate the descriptor and regenerate the WFD IE themselves —
+  under the OUI they are allowed to use.
+
+The call, taken from the box's own `CMiracastSinkSessionMgr::EnableProvider`:
+
+```c
+DWORD WlanNotifyVsIeProviderExInt(HANDLE hWfd, const GUID *provider, DWORD cb, BYTE *msg);
+```
+
+Named exports (ordinals 199/203/204), synchronous, plain Win32 return: `0` success, `13` the
+content rejection above, `87` bad args, `1168` unknown provider GUID. The message is 20 bytes
+for every command, and the fields were traced to
+`CDeviceInformationSubelementEncoder::EncodeSubelement` — the same WFD subelement type 0,
+length 6 that §2 describes and that `DeviceInformation::sink` builds on Linux:
+
+| offset | width | command 0 (Enable) | command 3 (SetSinkMode) |
+|---|---|---|---|
+| `0x00` | u32 | `0` | `3` |
+| `0x04` | u32 | `LCPSupported` → device-info bit 8 | device type: **1 = Primary Sink**, 0 tears down |
+| `0x08` | u32 | `TimeSyncSupported` → bit 9 | — |
+| `0x0c` | u32 | → bit 14; in-box producers send 0 | — |
+| `0x10` | u16 | `SessionMgmtControlPort` = 7236, big-endian on the wire | — |
+
+Each provider has its own message shape — the WSC one is `{cmd, payloadOffset, payloadLen, 0, 0}`
+— so that layout is not a header to reuse across GUIDs. Use the `Ex` form: the handle is the
+refcount key the service reaps the advertisement against, and the handle-less variant passes
+NULL, which nothing runs down.
+
+**Access control, in full.** `WlanSvcStartRPCServer` registers two `ncalrpc`-only interfaces:
+`{266F33B4-C7C1-4BD1-8F52-DDB8F2214EA9}` ("Wlan Service", opnums 112/113) and `…EB0`
+("Wlan Service LowPriv", opnum 19), both with flags `0x29`
+(AUTOLISTEN | ALLOW_SECURE_ONLY | ALLOW_LOCAL_ONLY) and the **same** callback.
+`LocalSecurityCheckCallback` in its entirety: parse the binding, `wcscmp(protseq, L"ncalrpc")`,
+return `RPC_S_ACCESS_DENIED` if it is not local. No impersonation, no token, no capability SID,
+no AppContainer test. The LowPriv tier differs only in its security descriptor — the
+AppContainer one, which is why the WinRT layer is its sole consumer — while the main interface's
+DACL grants `CC|RC` to **Everyone**.
+
+**Measured 2026-09-18 on `steamdick` (10.0.26200.9457)**, by
+`crates/proto-miracast/examples/wfd-sink-provider.rs`, run over SSH as the ordinary
+**unelevated** `dma.space` account with **no package identity**:
+
+```text
+OPEN    WFD handle -> 0 (ERROR_SUCCESS) negotiated_version=1 handle=0x1
+EVENT   publisher status=Started error=Success
+CALL    enable        msg=00000000 00000000 00000000 00000000 441c0000 -> 0 (ERROR_SUCCESS)
+CALL    set_sink_mode msg=03000000 01000000 00000000 00000000 00000000 -> 0 (ERROR_SUCCESS)
+MISSING WFDStartDisplaySink
+```
+
+And from a second radio — a Linux box driving `fi.w1.wpa_supplicant1.Interface.P2PDevice.Find`
+and reading each peer's `IEs` property, which wpa_supplicant populates **only** from a peer's
+WFD IE (`info->wfd_subelems`, i.e. OUI `50:6f:9a` type `0x0a`):
+
+```text
+PEER 5cb26d9597f6 name="STEAMDICK"  ies = 00 0006 0011 1c44 0006
+```
+
+Subelement `0` (WFD Device Information), length 6, bitmap `0x0011` — device type bits[1:0] =
+`01` **Primary Sink**, session availability bits[5:4] = `01` **Available** — control port
+`0x1c44` = **7236**, max throughput 6 Mbps. That is the exact element (c) was refused for
+trying to write, on the air, put there by the provider on our behalf.
+
+**The port proves it is ours and not a default.** Re-run with `--port=7777` and the same read
+returns `00 0006 0011 1e61 0006` — `0x1e61` = 7777. So `+0x10` is `SessionMgmtControlPort`,
+native-endian in the message and big-endian on the wire, and the value we pass is the value a
+source sees.
+
+Teardown is clean: after `set_sink_mode(0)`, `disable` and closing the handle, the box is not a
+P2P peer at all — a flushed `Find` does not list it. Nothing persists past the process.
+
+Two things this does **not** establish, and they are the next questions rather than caveats on
+this one. Advertising is not a session: something still has to *serve* the RTSP exchange, and
+whether that can be us depends on whether Windows' own `WiFiDisplay.dll` sink now expects to
+handle it — `SetSinkMode` may have told the in-box stack it is on duty, not merely told the
+radio what to say. And no real source has yet been pointed at the result. So the honest state
+is: **a third-party process can make Windows advertise itself as a Miracast sink, and whether a
+third-party process can then *be* that sink is open.** `main.rs`'s refusal on non-Linux stays
+until that second question is answered, and the `MiracastBackend` trait is what makes answering
+it a new impl rather than a core change.
 
 Note also that the WDDM custom-Miracast-stack model is deprecated and source-side only: *"Driver
 developers should no longer implement a custom Miracast stack. Microsoft might remove support for
