@@ -113,6 +113,34 @@ let
     exit 1
   '';
 
+  # The Desktop shortcut to the launcher.
+  #
+  # `WScript.Shell` is how a `.lnk` gets written without shipping a binary to write it,
+  # and it has been present on every Windows this project will ever see. The Desktop is
+  # asked for rather than assumed: `%USERPROFILE%\Desktop` is wrong on any box whose
+  # profile folders are redirected, and being wrong there means a shortcut nobody finds.
+  #
+  # It points at `launcher.exe`, not at the scheduled task: the task is the *autostart*,
+  # and a human double-clicking this wants the thing itself. The icon comes out of the
+  # launcher, which carries the receiver's (e9fb5c8).
+  shortcutPs1 = pkgs.writeText "castaway-shortcut.ps1" ''
+    param([Parameter(Mandatory = $true)][string]$Root)
+    $ErrorActionPreference = 'Stop'
+    $target = Join-Path $Root 'launcher.exe'
+    if (-not (Test-Path -LiteralPath $target)) {
+      Write-Error "no launcher at $target"
+      exit 1
+    }
+    $link = Join-Path ([Environment]::GetFolderPath('Desktop')) 'castaway.lnk'
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+    $shortcut.TargetPath = $target
+    $shortcut.WorkingDirectory = $Root
+    $shortcut.IconLocation = "$target,0"
+    $shortcut.Description = 'castaway receiver'
+    $shortcut.Save()
+    Write-Host "  $link -> $target"
+  '';
+
   # What a version directory on the box actually contains, file by file.
   #
   # The whole point of the incremental deploy: 561 MB of tree, of which `castaway.exe` is
@@ -735,11 +763,21 @@ let
   #
   # Three things, and only the third needs elevation:
   #
-  #   1. build the install root and seed it from the current artifact;
+  #   1. build the install root and seed it from an artifact — the working tree's by
+  #      default, or a **GitHub release** with `--release [TAG]`;
   #   2. replace the scheduled task with an **ONLOGON** one pointing at `launcher.exe` —
   #      which also fixes an adjacent gap nobody had filed: today's `/SC ONCE /ST 23:59` is
   #      run by hand, so a Windows reboot left the panel dead until somebody re-ran it;
   #   3. trust the Authenticode certificate (#344) once.
+  #
+  # **`--release` is how a box joins the update stream rather than a build loop.** A
+  # locally built seed and a released one differ in three ways that all matter to the
+  # updater: the release is the bits the attestation was made over, its version directory
+  # is named after the *commit* (which is what `Agent::look` derives from `manifest.json`,
+  # so an unattended update never re-installs what is already there under another name),
+  # and the manifest travels into the tree beside it for the same reason the updater puts
+  # it there. A box seeded from a local build is a box whose first 4 a.m. update is a
+  # 250 MB re-download of what it is already running.
   #
   # **Firewall: nothing to do, and that is a decision rather than an omission.** The rules
   # `nix run .#windows-firewall` writes are port-scoped from `nix/network-surface.json`, so
@@ -748,21 +786,70 @@ let
   # elevated one-shot, exactly as before.
   migrate = pkgs.writeShellApplication {
     name = "castaway-windows-migrate";
-    runtimeInputs = [ pkgs.openssh pkgs.coreutils pkgs.unzip ];
+    runtimeInputs = [ pkgs.openssh pkgs.coreutils pkgs.unzip pkgs.gh pkgs.jq pkgs.gnugrep ];
     text = preamble + layout + ''
       artifact="castaway-windows-electron"
+      # The repository the receiver updates itself from — `Config::update` defaults to
+      # this (crates/app/src/config.rs), and a seed pulled from anywhere else would put
+      # the box on a stream its own updater does not read.
+      repo="''${CASTAWAY_RELEASE_REPO:-schlarpc/castaway}"
+      release=""
+      tag=""
+      for arg in "$@"; do
+        case "$arg" in
+          --release) release=1 ;;
+          --*) echo "usage: castaway-windows-migrate [--release [TAG]]" >&2; exit 1 ;;
+          *) tag="$arg" ;;
+        esac
+      done
 
       say() { printf '\n==> %s\n' "$*"; }
       die() { printf '\nerror: %s\n' "$*" >&2; exit 1; }
 
-      say "building .#$artifact.archive"
-      store=$(nix build --no-link --print-out-paths ".#$artifact.archive")
-      zip="$store/$artifact.zip"
-      [ -f "$zip" ] || die "no archive at $zip"
-      zip_sha=$(sha256sum "$zip" | cut -d' ' -f1)
+      [ -z "$tag" ] || [ -n "$release" ] || die "a tag names a release: pass --release $tag"
+
+      if [ -n "$release" ]; then
+        work=$(mktemp -d)
+        # shellcheck disable=SC2064 # expanding $work now is the point: the trap outlives it.
+        trap "rm -rf '$work'" EXIT
+        if [ -z "$tag" ]; then
+          tag=$(gh release view --repo "$repo" --json tagName --jq .tagName) \
+            || die "could not ask $repo which release is latest"
+        fi
+
+        say "fetching $tag from $repo"
+        # The manifest first, and by itself: it is 250 bytes that say what the artifact is
+        # called and what it must hash to, so the 250 MB download has something to be
+        # checked against rather than being trusted for having arrived.
+        gh release download "$tag" --repo "$repo" --pattern manifest.json --dir "$work" --clobber \
+          || die "$tag carries no manifest.json"
+        asset=$(jq -er .artifact "$work/manifest.json") || die "manifest names no artifact"
+        want_sha=$(jq -er .sha256 "$work/manifest.json") || die "manifest carries no sha256"
+        version=$(jq -er .commit "$work/manifest.json") || die "manifest names no commit"
+        build=$(jq -er .build "$work/manifest.json") || die "manifest carries no build number"
+        # A directory name the launcher and the updater can both parse, or nothing: a
+        # forty-hex commit is what `VersionId::parse` takes, and a manifest that says
+        # anything else is one this box must not be pointed at.
+        printf '%s' "$version" | grep -Eqx '[0-9a-f]{40}' \
+          || die "manifest commit '$version' is not a forty-character sha"
+
+        gh release download "$tag" --repo "$repo" --pattern "$asset" --dir "$work" --clobber \
+          || die "$tag carries no $asset"
+        zip="$work/$asset"
+        zip_sha=$(sha256sum "$zip" | cut -d' ' -f1)
+        [ "$zip_sha" = "$want_sha" ] \
+          || die "$asset hashes $zip_sha, its manifest says $want_sha"
+        printf '    %s: build %s, commit %s\n' "$tag" "$build" "''${version:0:7}"
+      else
+        say "building .#$artifact.archive"
+        store=$(nix build --no-link --print-out-paths ".#$artifact.archive")
+        zip="$store/$artifact.zip"
+        [ -f "$zip" ] || die "no archive at $zip"
+        zip_sha=$(sha256sum "$zip" | cut -d' ' -f1)
+        version="''${zip_sha:0:40}"
+      fi
       exe_sha=$(unzip -p "$zip" "$artifact/castaway.exe" | sha256sum | cut -d' ' -f1)
       [ "''${#exe_sha}" -eq 64 ] || die "no $artifact/castaway.exe inside $zip"
-      version="''${zip_sha:0:40}"
 
       resolve_root
       say "install root: $root  (user $user)"
@@ -772,6 +859,19 @@ let
 
       on_box "mkdir \"$root\" 2>nul & mkdir \"$root\\versions\" 2>nul" || true
       stage_version "$zip" "$zip_sha" "$exe_sha" "$version"
+
+      # sftp mangles backslashes; it takes the same path with forward slashes, and so does
+      # every Windows API the other side of it.
+      root_fwd="''${root//\\//}"
+      if [ -n "$release" ]; then
+        # The manifest travels into the tree, exactly as `Agent::stage` puts it there: it
+        # is what a later boot reads to know what this tree is without asking the network,
+        # and what the updater's "already staged" check looks for before downloading a
+        # release the box is already running.
+        scp "''${ssh_opts[@]}" -q "$work/manifest.json" \
+          "$host:$root_fwd/versions/$version/manifest.json" \
+          || die "could not put manifest.json beside the staged tree"
+      fi
 
       # The launcher is installed at the *root*, from inside the version tree that carries
       # it — so the one binary the scheduled task names came out of the same archive as
@@ -790,8 +890,87 @@ let
       # This is a *managed* install from here on, so the updater is armed.
       on_box "if exist \"$root\\hold\" del /q \"$root\\hold\"" || true
 
-      root_fwd="''${root//\\//}"
       scp "''${ssh_opts[@]}" -q ${tailPs1} "$host:$root_fwd/tail.ps1"
+
+      # One shortcut, on the Desktop, and deliberately nothing in the Startup folder: the
+      # ONLOGON task below is the autostart, and a second one would start a second
+      # launcher whose receiver cannot bind the ports the first one holds.
+      say "putting a shortcut to the launcher on the Desktop"
+      scp "''${ssh_opts[@]}" -q ${shortcutPs1} "$host:castaway-shortcut.ps1"
+      on_box "powershell -NoProfile -ExecutionPolicy Bypass -File castaway-shortcut.ps1 -Root \"$root\"" \
+        | unix || die "could not write the Desktop shortcut"
+      on_box 'del /q castaway-shortcut.ps1' || true
+
+      # Everything above this line is per-user and needs no rights at all — which is the
+      # layout's own claim, now tested: the whole install went onto a box whose console
+      # account is not an administrator. Everything below needs an administrator, and on
+      # such a box there is no way to get one over SSH: elevation is a UAC prompt, and a
+      # UAC prompt is answered on the console or not at all.
+      if grep -q 'BEGIN CERTIFICATE' ${./windows-codesign.crt}; then
+        scp "''${ssh_opts[@]}" -q ${./windows-codesign.crt} "$host:$root_fwd/castaway-codesign.crt"
+        have_cert=1
+      else
+        echo "note: nix/windows-codesign.crt carries no certificate yet (#348), so there" >&2
+        echo "is nothing to trust. Re-run this after the keygen." >&2
+        have_cert=""
+      fi
+
+      if ! on_box 'net session >nul 2>&1'; then
+        # A script rather than a paragraph of instructions, because the instructions are
+        # three commands that have to be typed exactly on a machine whose only keyboard is
+        # a touch panel. It elevates itself, so it is a double-click and one password
+        # rather than a right-click, a shell, and a transcription.
+        say "this session is not elevated; leaving a one-shot on the Desktop instead"
+        finish=$(mktemp)
+        # CRLF: this is read by cmd.exe, which mis-parses a `for`/`if` block that ends in
+        # bare LF — and does it silently, which is the worst way for a setup script to be
+        # wrong.
+        sed 's/$/\r/' > "$finish" <<EOF
+@echo off
+setlocal
+set "ROOT=$root"
+set "RUNAS=$user"
+net session >nul 2>&1
+if errorlevel 1 (
+  echo Asking for administrator rights...
+  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+  exit /b 0
+)
+echo === the ONLOGON launcher task, running as %RUNAS% on the console session
+schtasks /create /TN castaway /TR "%ROOT%\\launcher.exe" /SC ONLOGON /RU %RUNAS% /IT /F
+echo.
+echo === the code-signing certificate
+if exist "%ROOT%\\castaway-codesign.crt" (certutil -addstore -f Root "%ROOT%\\castaway-codesign.crt") else (echo none staged, skipping)
+echo.
+echo === castaway firewall rules currently on this box
+rem A bare pipe, not a caret-escaped one: cmd's escape character is literal inside quotes,
+rem so "^|" would reach PowerShell as text and fail to parse.
+powershell -NoProfile -Command "(Get-NetFirewallRule -Group castaway -ErrorAction SilentlyContinue | Measure-Object).Count"
+echo (0 means the surface is closed: run 'nix run .#windows-firewall' against an admin account)
+echo.
+echo === starting the panel
+schtasks /run /TN castaway
+echo.
+pause
+EOF
+        scp "''${ssh_opts[@]}" -q "$finish" "$host:$root_fwd/castaway-finish-setup.cmd"
+        rm -f "$finish"
+        # On the Desktop, where a human at the panel will find it — the install root is a
+        # path nobody browses to on a touchscreen.
+        on_box "powershell -NoProfile -Command \"Copy-Item -LiteralPath '$root\\castaway-finish-setup.cmd' -Destination (Join-Path ([Environment]::GetFolderPath('Desktop')) 'castaway-finish-setup.cmd') -Force\"" \
+          || die "could not put castaway-finish-setup.cmd on the Desktop"
+
+        say "installed, and waiting on one elevated step."
+        echo "    versions\\$version is current, the updater is armed, and the Desktop has"
+        echo "    a shortcut to the launcher."
+        echo
+        echo "    On the panel, double-click castaway-finish-setup.cmd and give it the"
+        echo "    administrator password. It creates the ONLOGON task, trusts the"
+        echo "    certificate$([ -n "$have_cert" ] || echo " (none staged)"), reports the firewall rules and starts the panel."
+        echo "    Until then nothing starts the receiver: SSH lands in session 0, so a"
+        echo "    launch from here would render to nothing (docs/cross-build.md)."
+        exit 0
+      fi
 
       say "replacing the scheduled task with an ONLOGON launcher task"
       # ONLOGON rather than ONCE: the panel has to come back after a reboot by itself, and
@@ -802,22 +981,9 @@ let
       on_box "schtasks /create /TN castaway /TR \"$root\\launcher.exe\" /SC ONLOGON /RU $user /IT /F" \
         | unix | grep -v '^WARNING: Task may not run' || true
 
-      # The one elevated step, and the only one. Skipped rather than failed where the
-      # certificate does not exist yet (#348): an unsigned artifact still runs, it just has
-      # no publisher, and refusing to migrate over that would be refusing over cosmetics.
-      if grep -q 'BEGIN CERTIFICATE' ${./windows-codesign.crt}; then
-        if on_box 'net session >nul 2>&1'; then
-          say "trusting the castaway code-signing certificate"
-          scp "''${ssh_opts[@]}" -q ${./windows-codesign.crt} "$host:castaway-codesign.crt"
-          on_box 'certutil -addstore -f Root castaway-codesign.crt' | unix | tail -2
-          on_box 'del /q castaway-codesign.crt' || true
-        else
-          echo "warning: the SSH session is not elevated, so the code-signing certificate" >&2
-          echo "was not imported. Re-run this with an elevated session (#346 step 3)." >&2
-        fi
-      else
-        echo "note: nix/windows-codesign.crt carries no certificate yet (#348), so there" >&2
-        echo "is nothing to trust. Re-run this after the keygen." >&2
+      if [ -n "$have_cert" ]; then
+        say "trusting the castaway code-signing certificate"
+        on_box "certutil -addstore -f Root \"$root\\castaway-codesign.crt\"" | unix | tail -2
       fi
 
       say "starting the launcher on the console session"

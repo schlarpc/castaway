@@ -67,6 +67,8 @@ machine on one LAN — so both scripts read `CASTAWAY_WINDOWS_HOST=user@address`
 export CASTAWAY_WINDOWS_HOST=user@panel
 nix run .#windows-firewall            # once per box; --close takes it down again
 nix run .#windows-migrate             # once per box; installs the launcher + the logon task
+nix run .#windows-migrate -- --release        # …seeded from the latest GitHub release
+nix run .#windows-migrate -- --release build-ba630b7   # …or from a named one
 nix run .#deploy-windows              # build → copy → verify → point → launch → stream the log
 nix run .#deploy-windows -- --force   # re-copy even if the box already has these bits
 nix run .#deploy-windows -- --no-launch castaway-windows-electron
@@ -136,7 +138,44 @@ version, the pointer pair, an **ONLOGON** `/IT` scheduled task, and the code-sig
 into `LocalMachine\Root`. It is idempotent, so it is also how a launcher change or a certificate
 rotation gets onto the box. The ONLOGON task fixes an adjacent gap that predates auto-update:
 the old `/SC ONCE /ST 23:59` task was run by hand, so a Windows reboot left the panel dead until
-somebody re-ran it.
+somebody re-ran it. It also puts **one** shortcut to `launcher.exe` on the Desktop, and
+deliberately nothing in the Startup folder: the ONLOGON task is the autostart, and a second one
+would start a second launcher whose receiver cannot bind the ports the first one holds.
+
+`--release [TAG]` seeds it from a GitHub release instead of this working tree, defaulting to the
+latest. That is the difference between a box on the update stream and a box on a build loop, in
+three parts: the release is the bits the attestation was made over; its version directory is
+named after the **commit**, which is what the in-app updater derives from `manifest.json`, so an
+unattended update does not re-install what is already running under another name; and
+`manifest.json` travels into the version tree beside it, for the same reason the updater puts it
+there. The manifest is fetched and checked first, so the 250 MB artifact has a digest to be
+verified against rather than being trusted for having arrived.
+
+**The install layout needs no rights; three things around it do.** Everything under
+`%LOCALAPPDATA%` is the account's own, which is the layout's claim and is now tested — the whole
+tree went onto a box whose console account is not an administrator. What that account cannot do
+is register the scheduled task (`schtasks /create` and `Register-ScheduledTask` both answer
+*Access is denied*, in a subfolder as well as at the root), import the certificate, or touch the
+firewall — it cannot even read the rules back (`Get-NetFirewallRule`: "Cannot connect to CIM
+server. Access denied"). Machine-scoped rules from an earlier account do survive, so a box that
+was once set up may still have its surface open.
+
+**Elevation is a console-only affair**, and that is the constraint to design around rather than
+work around: elevation on Windows is a UAC prompt, a UAC prompt is answered on the desktop, and
+SSH has no desktop. So `windows-migrate` against an unelevated session does every per-user step,
+then leaves **`castaway-finish-setup.cmd`** on the Desktop and stops. Double-clicking it on the
+panel raises the UAC credential prompt; one administrator password later it has created the
+ONLOGON task, trusted the certificate, reported how many castaway firewall rules the box has, and
+started the panel. It is generated per box, with the install root and the account baked in,
+because an elevated shell's `%LOCALAPPDATA%` is the *administrator's* and a script that resolved
+its paths at run time would install the task against the wrong tree.
+
+The durable fix for a box like this is an administrator account that accepts our key, at which
+point `windows-firewall` and the rest work from Linux again. Note that Windows sshd does not read
+`~/.ssh/authorized_keys` for members of Administrators: the stock `Match Group administrators`
+block at the end of `sshd_config` sends it to `%ProgramData%\ssh\administrators_authorized_keys`,
+which must also be ACL'd down to `Administrators` and `SYSTEM` (`icacls … /inheritance:r`) or
+sshd ignores it silently.
 
 `deploy-windows` is built around the assumption that **a stale tree that looks deployed is the
 expensive failure**: you change something, the copy silently doesn't land, and you spend the
