@@ -16,6 +16,11 @@ inputs:
       group saves, and only on pushes to main: every extra saver is an extra multi-GB
       entry in a 10 GB budget, and a PR's store belongs to the PR.
     default: "false"
+  nix-installer-tag:
+    description: >
+      The nix-installer release to install, which fixes the Determinate Nix version and
+      with it the store database schema. Part of the cache key: see the cache step.
+    default: v3.24.5
   cache-gc-size:
     description: >
       Prune the store to at most this size before saving, so the entry stays inside its
@@ -108,8 +113,17 @@ runs:
     # Bind-mounting the host's is the rest of the fix. Harmless for every other job — a
     # path in the sandbox that nothing else opens — and the alternative was keeping the
     # network leg out of `nix flake check` entirely.
+    #
+    # `source-tag`: pinned, because the default is whatever `stable` is that day, and the
+    # cache below restores a store database written by the previous run's Nix. On
+    # 2026-12-11 `stable` moved to v3.25.0, whose `ValidPaths` table has a different
+    # column count from the v3.24.x snapshot, and every job died merging the two
+    # (`table ValidPaths has 9 columns but 10 values were supplied`) before building
+    # anything. To bump the pin, change `nix-installer-tag`. The cache key includes it,
+    # so the new version starts its own snapshot and never merges an old one.
     - uses: DeterminateSystems/nix-installer-action@v22
       with:
+        source-tag: ${{ inputs.nix-installer-tag }}
         extra-conf: |
           extra-sandbox-paths = /dev/net/tun
 
@@ -125,10 +139,14 @@ runs:
     # so a dependency bump starts a fresh entry and anything else restores the previous
     # snapshot by prefix; `purge` deletes the superseded entries at save time, which is
     # what keeps the two groups' entries from crowding each other out of the budget.
+    #
+    # The installer tag is in the key *and* the restore prefix: a snapshot is only
+    # restorable by the Nix whose schema wrote it. The purge prefix leaves it out, so a
+    # save after a bump also deletes the previous version's entries.
     - uses: nix-community/cache-nix-action@v7
       with:
-        primary-key: nix-${{ inputs.cache-group }}-${{ hashFiles('flake.lock', 'Cargo.lock') }}
-        restore-prefixes-first-match: nix-${{ inputs.cache-group }}-
+        primary-key: nix-${{ inputs.cache-group }}-${{ inputs.nix-installer-tag }}-${{ hashFiles('flake.lock', 'Cargo.lock') }}
+        restore-prefixes-first-match: nix-${{ inputs.cache-group }}-${{ inputs.nix-installer-tag }}-
         save: ${{ inputs.cache-save }}
         gc-max-store-size-linux: ${{ inputs.cache-gc-size }}
         purge: ${{ inputs.cache-save }}
