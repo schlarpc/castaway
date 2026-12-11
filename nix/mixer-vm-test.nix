@@ -104,11 +104,39 @@ pkgs.testers.runNixOSTest {
     # And then the thing the test actually needs: `OutputSelection::SystemDefault` asks
     # for the default sink, and wireplumber registers the ALSA node seconds after PipeWire
     # will answer `pactl info`. Opening in that window is a device that is not there yet.
-    machine.wait_until_succeeds(
-        f"su tester -c 'export XDG_RUNTIME_DIR=/run/user/{uid}; "
-        f"pactl list short sinks | grep -q alsa_output'",
-        timeout=60,
-    )
+    #
+    # Bimodal on CI: about 1.3 s on every passing run, and on 2026-12-10 never in 60 s,
+    # with a guest journal identical to a passing one up to that point. So when it
+    # expires, what the graph *does* see is the diagnosis: does PipeWire have the card,
+    # did WirePlumber's ALSA monitor create a device or a node, can tester open
+    # /dev/snd, and what WirePlumber said about it.
+    try:
+        machine.wait_until_succeeds(
+            f"su tester -c 'export XDG_RUNTIME_DIR=/run/user/{uid}; "
+            f"pactl list short sinks | grep -q alsa_output'",
+            timeout=60,
+        )
+    except Exception:
+        for cmd in [
+            "ls -l /dev/snd",
+            "udevadm info /dev/snd/controlC0",
+            "journalctl _SYSTEMD_USER_UNIT=wireplumber.service "
+            "_SYSTEMD_USER_UNIT=pipewire.service --no-pager -o short-monotonic",
+        ]:
+            print(f"--- {cmd}")
+            print(machine.execute(f"{cmd} 2>&1")[1])
+        for cmd in [
+            "pactl list short cards",
+            "pactl list short sinks",
+            "wpctl status",
+            "pw-cli ls Device",
+            "systemctl --user status pipewire wireplumber --no-pager",
+        ]:
+            print(f"--- (tester) {cmd}")
+            print(machine.execute(
+                f"su tester -c 'export XDG_RUNTIME_DIR=/run/user/{uid}; {cmd} 2>&1'"
+            )[1])
+        raise
     print(as_tester("pactl list short sinks"))
 
     # `--test-threads=1` is not tidiness: both tests open the one device and measure

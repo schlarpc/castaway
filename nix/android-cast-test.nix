@@ -189,6 +189,18 @@ let
       tail -40 "$WORK/emulator.log"
       tail -40 "$WORK/castaway-stdout.log"
       tail -80 ${journal} 2>/dev/null
+      # The derivation fails, so `$out` and the logcat and capture inside it are thrown
+      # away. Anything a failed CI run needs to say has to be printed here. The picker
+      # failure (2026-12-02, 12-03) is bimodal: a passing run lists the receiver in 3-8 s,
+      # a failing one never does, from a clean first boot, and our journal shows no
+      # CASTv2 connection. Three facts tell its causes apart. Did GMS's scanner run and
+      # what did it decide (its own log tags), did its mDNS query cross the tap, and did
+      # our answer cross back.
+      echo "== GMS discovery, from logcat"
+      grep -E "DeviceScanner|DiscoveryManager|CastMediaRouteProvider|MdnsDeviceScanner|MediaRouter|CastDevice|Mdns" \
+        "$WORK/logcat.txt" 2>/dev/null | tail -120
+      echo "== mDNS on the segment"
+      tcpdump -nr "$WORK/segment.pcap" udp port 5353 2>/dev/null | tail -60
       exit 1
     fi
 
