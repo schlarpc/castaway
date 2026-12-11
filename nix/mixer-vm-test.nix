@@ -53,6 +53,12 @@ pkgs.testers.runNixOSTest {
       pulse.enable = true;
       wireplumber.enable = true;
     };
+    # Debug for the two topics that decide whether the card gets a node: the ALSA
+    # monitor (reservation, device creation) and device profile selection. The start-up
+    # race described in the test script happens in exactly these, and it happens too
+    # rarely to reproduce on demand, so every run records them.
+    systemd.user.services.wireplumber.environment.WIREPLUMBER_DEBUG =
+      "I,s-monitors:D,s-device:D,m-reserve-device:D";
 
     users.users.tester = {
       isNormalUser = true;
@@ -105,38 +111,59 @@ pkgs.testers.runNixOSTest {
     # for the default sink, and wireplumber registers the ALSA node seconds after PipeWire
     # will answer `pactl info`. Opening in that window is a device that is not there yet.
     #
-    # Bimodal on CI: about 1.3 s on every passing run, and on 2026-12-10 never in 60 s,
-    # with a guest journal identical to a passing one up to that point. So when it
-    # expires, what the graph *does* see is the diagnosis: does PipeWire have the card,
-    # did WirePlumber's ALSA monitor create a device or a node, can tester open
-    # /dev/snd, and what WirePlumber said about it.
-    try:
-        machine.wait_until_succeeds(
-            f"su tester -c 'export XDG_RUNTIME_DIR=/run/user/{uid}; "
-            f"pactl list short sinks | grep -q alsa_output'",
-            timeout=60,
-        )
-    except Exception:
+    #
+    # Bimodal: about 1.3 s on every passing run, and sometimes never. CI hit it on
+    # 2026-12-10, and it reproduced locally in 1 run in 32 under load. In that state
+    # WirePlumber has created the ALSA *device* (reservation acquired, ports enumerated)
+    # but it exposes no profiles at all, not even `off`, so no node is ever made and the
+    # only sink is the `auto_null` fallback. It is a start-up race inside the session
+    # manager, which is this test's environment and not what it measures (the mixer
+    # against a real clock). So the precondition gets a bounded wait, and one restart of
+    # WirePlumber if it expires, announced loudly. A second expiry fails as before.
+    # Either way the state is dumped first, so each occurrence adds to the record of what
+    # the race is.
+    sink_ready = (
+        f"su tester -c 'export XDG_RUNTIME_DIR=/run/user/{uid}; "
+        f"pactl list short sinks | grep -q alsa_output'"
+    )
+
+    def dump_audio_state():
         for cmd in [
             "ls -l /dev/snd",
-            "udevadm info /dev/snd/controlC0",
             "journalctl _SYSTEMD_USER_UNIT=wireplumber.service "
             "_SYSTEMD_USER_UNIT=pipewire.service --no-pager -o short-monotonic",
         ]:
             print(f"--- {cmd}")
             print(machine.execute(f"{cmd} 2>&1")[1])
         for cmd in [
-            "pactl list short cards",
+            "pactl list cards",
             "pactl list short sinks",
             "wpctl status",
-            "pw-cli ls Device",
-            "systemctl --user status pipewire wireplumber --no-pager",
+            "pw-cli enum-params alsa_card.platform-snd_dummy.0 EnumProfile",
+            "pw-cli enum-params alsa_card.platform-snd_dummy.0 Profile",
         ]:
             print(f"--- (tester) {cmd}")
             print(machine.execute(
                 f"su tester -c 'export XDG_RUNTIME_DIR=/run/user/{uid}; {cmd} 2>&1'"
             )[1])
-        raise
+
+    try:
+        # Twenty seconds against a norm of 1.3: the margin is for a slow runner, and
+        # the stuck state does not resolve on its own in any amount of time.
+        machine.wait_until_succeeds(sink_ready, timeout=20)
+    except Exception:
+        print("!!! the ALSA sink never appeared; dumping state and restarting WirePlumber once")
+        dump_audio_state()
+        machine.succeed(
+            "systemctl --user --machine=tester@.host restart wireplumber.service"
+        )
+        try:
+            machine.wait_until_succeeds(sink_ready, timeout=60)
+        except Exception:
+            print("!!! still no ALSA sink after a WirePlumber restart")
+            dump_audio_state()
+            raise
+        print("!!! RECOVERED: the ALSA sink appeared after restarting WirePlumber")
     print(as_tester("pactl list short sinks"))
 
     # `--test-threads=1` is not tidiness: both tests open the one device and measure
