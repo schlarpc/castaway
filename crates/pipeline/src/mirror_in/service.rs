@@ -27,7 +27,7 @@ use webrtc::runtime::{default_runtime, Runtime};
 
 use super::assemble::{MirrorCodec, TrackAssembler};
 use crate::error::PipelineError;
-use crate::ice_ports::PortPool;
+use crate::ice_ports::{build_failure, Attempt, ClaimError, PortPool};
 
 /// How long to wait for ICE gathering before answering with what we have.
 ///
@@ -135,19 +135,19 @@ impl MirrorReceiver {
             .map_err(|e| PipelineError::Remote(format!("offer: {e}")))?;
         let wants_audio = offer_has_audio(offer_sdp);
 
-        let port = self
+        // A negotiation that failed gives its port back (the claim does that), or a run of
+        // bad offers would exhaust the range and the next real sender would be refused.
+        match self
             .shared
             .ports
-            .take()
-            .ok_or_else(|| PipelineError::Remote("every mirroring port is in use".into()))?;
-        match self.negotiate(offer, wants_audio, port).await {
-            Ok(answer) => Ok(answer),
-            Err(e) => {
-                // A negotiation that failed must not keep its port, or a run of bad offers
-                // exhausts the range and the next real sender is refused.
-                self.shared.ports.give_back(port);
-                Err(e)
-            }
+            .claim(|port| self.negotiate(offer.clone(), wants_audio, port))
+            .await
+        {
+            Ok((_port, answer)) => Ok(answer),
+            Err(ClaimError::Exhausted) => Err(PipelineError::Remote(
+                "every mirroring port is in use".into(),
+            )),
+            Err(ClaimError::Failed(e)) => Err(e),
         }
     }
 
@@ -156,7 +156,7 @@ impl MirrorReceiver {
         offer: RTCSessionDescription,
         wants_audio: bool,
         port: u16,
-    ) -> Result<MirrorAnswer, PipelineError> {
+    ) -> Result<MirrorAnswer, Attempt<PipelineError>> {
         let mut media_engine = MediaEngine::default();
         for (kind, codec) in receivable_codecs() {
             media_engine
@@ -196,7 +196,7 @@ impl MirrorReceiver {
             )
             .build()
             .await
-            .map_err(|e| PipelineError::Remote(format!("peer connection: {e}")))?;
+            .map_err(build_failure)?;
         let connection: Arc<dyn PeerConnection> = Arc::from(Box::new(connection) as Box<_>);
 
         // No local track is added: the offer's media sections become receive-only
@@ -228,10 +228,10 @@ impl MirrorReceiver {
         // Only now is the session worth keeping: everything above could have failed, and
         // a half-built connection in the slot is one `forget` would have to reason about.
         //
-        // The previous session is replaced and *then* closed, rather than closed first, so
-        // the new one never binds the port the old one is still holding. That costs a
-        // second port for as long as a teardown takes, which the 32-port default range has
-        // and to spare.
+        // The previous session is replaced and *then* closed, rather than closed first,
+        // so the old one never stands in the way of the new one while it negotiates. That
+        // costs a second port for as long as a teardown takes, which the 32-port default
+        // range has and to spare.
         let previous = self.shared.active.lock().ok().and_then(|mut held| {
             held.replace(Session {
                 connection: Arc::clone(&connection),
@@ -290,13 +290,14 @@ impl Shared {
         self.active.lock().ok().and_then(|mut held| held.take())
     }
 
-    /// Tear a session down, returning its port to the pool **once the socket is shut**.
+    /// Tear a session down, returning its port to the pool after `close()` resolves.
     ///
-    /// The ordering is the whole content. Returning the port first and closing after is
-    /// what the obvious code does, and it hands the next session a port whose UDP socket
-    /// the previous connection has not released yet: the bind fails, and the failure looks
-    /// like "the offer was not answerable" with nothing to say why. Three offers over a
-    /// four-port pool is enough to hit it on a loaded box, which is how it was found.
+    /// Returning the port first and closing after is what the obvious code does, and it
+    /// hands the next session a port whose UDP socket the previous connection still
+    /// holds. Closing first narrows that window but does not shut it: `close()` resolves
+    /// once webrtc-rs has *aborted* the driver task that owns the socket, and the task is
+    /// dropped later on another worker. [`PortPool::claim`] is what absorbs the rest. A
+    /// refused bind there moves on to the next port and does not refuse the sender.
     fn close(&self, session: Session) {
         let Session { connection, port } = session;
         let ports = Arc::clone(&self.ports);

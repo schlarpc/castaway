@@ -62,6 +62,112 @@ impl PortPool {
     pub fn in_use(&self) -> usize {
         self.taken.lock().map_or(0, |taken| taken.len())
     }
+
+    /// Run `attempt` on free ports until one of them binds, and keep that one.
+    ///
+    /// This, not the order a closing session hands its port back in, is what makes a port
+    /// safe to reuse. The pool can only know that a port is *unclaimed*. Whether the OS
+    /// will bind it is a separate fact. webrtc-rs's `close()` resolves as soon as it has
+    /// aborted the connection's driver task, and that task, which owns the UDP socket,
+    /// is dropped later on some other worker. Closing first and giving the port back
+    /// afterwards narrows the window but cannot close it. A trace of the refusal showed
+    /// the old socket shut 0.5 ms after the next session's bind had failed on it, in
+    /// about one run in thirty.
+    ///
+    /// So a port the OS refuses ([`Attempt::PortBusy`]) is set aside while the next
+    /// free one is tried. It goes back to the pool when this call returns: whoever holds
+    /// it is about to let go, and the next claim can have it. Any other failure
+    /// ([`Attempt::Failed`]) returns its port at once and ends the claim, because a
+    /// malformed offer is not going to be fixed by a different port.
+    ///
+    /// # Errors
+    /// [`ClaimError::Exhausted`] if every port is claimed or refused;
+    /// [`ClaimError::Failed`] with the first error that was not a refused bind.
+    pub async fn claim<T, E, F>(
+        &self,
+        mut attempt: impl FnMut(u16) -> F,
+    ) -> Result<(u16, T), ClaimError<E>>
+    where
+        // A plain closure returning a future, not an `AsyncFnMut`: an async closure's
+        // future borrows the closure, and rustc cannot yet prove that `Send` for every
+        // lifetime, which the `MirrorBackend` trait's futures have to be.
+        F: std::future::Future<Output = Result<T, Attempt<E>>>,
+    {
+        // Held by a guard rather than a local `Vec`, so that a caller dropping this future
+        // part-way (a timed-out answer, say) does not leak the ports it was holding.
+        let mut held = Held {
+            pool: self,
+            ports: Vec::new(),
+        };
+        loop {
+            let Some(port) = self.take() else {
+                return Err(ClaimError::Exhausted);
+            };
+            held.ports.push(port);
+            match attempt(port).await {
+                Ok(value) => {
+                    held.ports.retain(|&p| p != port);
+                    return Ok((port, value));
+                }
+                // Left in `held`: returned when the guard drops, not before, so this loop
+                // cannot take it again.
+                Err(Attempt::PortBusy) => {}
+                Err(Attempt::Failed(e)) => return Err(ClaimError::Failed(e)),
+            }
+        }
+    }
+}
+
+/// Ports a [`PortPool::claim`] is holding but not keeping. Returned when it drops.
+struct Held<'a> {
+    pool: &'a PortPool,
+    ports: Vec<u16>,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        for &port in &self.ports {
+            self.pool.give_back(port);
+        }
+    }
+}
+
+/// How one [`PortPool::claim`] attempt on one port went wrong.
+#[derive(Debug)]
+pub enum Attempt<E> {
+    /// The OS would not bind the port (`EADDRINUSE`). Try another one.
+    PortBusy,
+    /// Anything else. Another port would not help.
+    Failed(E),
+}
+
+impl<E> From<E> for Attempt<E> {
+    fn from(e: E) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// Why a [`PortPool::claim`] produced nothing.
+#[derive(Debug)]
+pub enum ClaimError<E> {
+    /// No port was free, or every free one was refused by the OS.
+    Exhausted,
+    /// An attempt failed for a reason other than its port.
+    Failed(E),
+}
+
+/// Sort a `PeerConnectionBuilder::build` failure. A refused bind is the only one a
+/// different port can fix.
+#[cfg(feature = "remote")]
+pub(crate) fn build_failure(e: webrtc::error::Error) -> Attempt<crate::error::PipelineError> {
+    match e {
+        webrtc::error::Error::Io(ref io) if io.0.kind() == std::io::ErrorKind::AddrInUse => {
+            Attempt::PortBusy
+        }
+        other => Attempt::Failed(crate::error::PipelineError::Remote(format!(
+            "peer connection: {other}"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -113,6 +219,68 @@ mod tests {
         // It comes from an operator's config file.
         let pool = PortPool::new(41063, 41032);
         assert_eq!(pool.take(), None);
+    }
+
+    #[tokio::test]
+    async fn a_refused_port_is_passed_over_and_given_back_afterwards() {
+        let pool = PortPool::new(41032, 41034);
+        let mut tried = Vec::new();
+        let claimed = pool
+            .claim(|port| {
+                tried.push(port);
+                std::future::ready(if port == 41032 {
+                    Err(Attempt::<()>::PortBusy)
+                } else {
+                    Ok(port)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(claimed, (41033, 41033));
+        assert_eq!(tried, [41032, 41033], "the refused port is not retried");
+        assert_eq!(pool.in_use(), 1, "only the bound port is kept");
+        assert_eq!(pool.take(), Some(41032), "the refused one went back");
+    }
+
+    #[tokio::test]
+    async fn every_port_refused_is_exhaustion_and_leaks_nothing() {
+        let pool = PortPool::new(41032, 41034);
+        let outcome = pool
+            .claim(|_| std::future::ready(Err::<(), _>(Attempt::<()>::PortBusy)))
+            .await;
+        assert!(matches!(outcome, Err(ClaimError::Exhausted)));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn any_other_failure_ends_the_claim_and_returns_the_port() {
+        let pool = PortPool::new(41032, 41034);
+        let mut attempts = 0;
+        let outcome = pool
+            .claim(|_| {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(Attempt::Failed("bad offer")))
+            })
+            .await;
+        assert!(matches!(outcome, Err(ClaimError::Failed("bad offer"))));
+        assert_eq!(attempts, 1, "a different port does not fix a bad offer");
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_claim_dropped_part_way_returns_what_it_held() {
+        let pool = PortPool::new(41032, 41034);
+        let pending = pool.claim(|port| async move {
+            if port == 41032 {
+                return Err(Attempt::<()>::PortBusy);
+            }
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        assert!(tokio::time::timeout(std::time::Duration::ZERO, pending)
+            .await
+            .is_err());
+        assert_eq!(pool.in_use(), 0);
     }
 
     #[test]

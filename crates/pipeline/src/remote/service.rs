@@ -34,7 +34,7 @@ use webrtc::runtime::{default_runtime, Runtime};
 use crate::error::PipelineError;
 use crate::stream::feed::{LiveFeed, Subscription};
 
-use crate::ice_ports::PortPool;
+use crate::ice_ports::{build_failure, Attempt, ClaimError, PortPool};
 
 /// The window a peer's loops are judged over, and what counts as a runaway in it.
 ///
@@ -241,19 +241,19 @@ impl RemoteService {
         (self.start)();
 
         let id = RemoteId::new(self.next_peer.fetch_add(1, Ordering::AcqRel));
-        let port = self
+        // A negotiation that failed gives its port back (the claim does that), or a run
+        // of bad offers would exhaust the range and the next real peer would be refused.
+        // A port the OS will not bind yet is passed over: see [`PortPool::claim`].
+        match self
             .ports
-            .take()
-            .ok_or_else(|| PipelineError::Remote("every remote port is in use".into()))?;
-
-        match self.build_peer(id, port, offer_sdp).await {
-            Ok(answer) => Ok(answer),
-            Err(e) => {
-                // A negotiation that failed must not keep its port, or a run of bad
-                // offers exhausts the range and the next real peer is refused.
-                self.ports.give_back(port);
-                Err(e)
+            .claim(|port| self.build_peer(id, port, offer_sdp))
+            .await
+        {
+            Ok((_port, answer)) => Ok(answer),
+            Err(ClaimError::Exhausted) => {
+                Err(PipelineError::Remote("every remote port is in use".into()))
             }
+            Err(ClaimError::Failed(e)) => Err(e),
         }
     }
 
@@ -262,7 +262,7 @@ impl RemoteService {
         id: RemoteId,
         port: u16,
         offer_sdp: &str,
-    ) -> Result<String, PipelineError> {
+    ) -> Result<String, Attempt<PipelineError>> {
         let offer = RTCSessionDescription::offer(offer_sdp.to_owned())
             .map_err(|e| PipelineError::Remote(format!("offer: {e}")))?;
         // Decided from the offer because nothing downstream can say it: see
@@ -315,7 +315,7 @@ impl RemoteService {
             )
             .build()
             .await
-            .map_err(|e| PipelineError::Remote(format!("peer connection: {e}")))?;
+            .map_err(build_failure)?;
         let connection: Arc<dyn PeerConnection> = Arc::from(Box::new(connection) as Box<_>);
 
         let ssrc = ssrc_for(id);
@@ -623,10 +623,11 @@ impl RemoteService {
         // strip, that means seeking to wherever the finger was when Wi-Fi died.
         self.input.push_gone(InputOrigin::Remote(id));
         info!(peer = id.get(), port = peer.port, "remote: peer gone");
-        // The port goes back **after** the socket is shut, not before. Released first, it
-        // is handed to the next peer while this connection still holds the UDP socket, and
-        // the bind fails at the moment somebody connects (found in the mirroring
-        // receiver, which shares this pool and this ordering).
+        // The port goes back after `close()` resolves, not before. Released first, it is
+        // handed to the next peer while this connection still holds the UDP socket.
+        // Closing first narrows that window without shutting it, because `close()` only
+        // aborts the task that owns the socket. `PortPool::claim` passes over a port
+        // that is still held, so the next peer gets another one and is not refused.
         let connection = peer.connection;
         let ports = Arc::clone(&self.ports);
         let port = peer.port;
