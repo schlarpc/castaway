@@ -29,6 +29,18 @@
 # of whichever encoding the archive happened to keep, and would never equal the live
 # hash `sdk-drift` compares it against.
 #
+# `--max-redirs 0` is load-bearing too, and `alternates` is what it makes room for. A
+# snapshot URL is immutable only while Wayback can load that capture. When it cannot, it
+# 302s to the *nearest* capture, which can be another version. On 2026-11-28 and -29,
+# `cast-app-hosting` failed twice with a hash mismatch whose "got" was the 11-13 bundle:
+# the pinned 20261121085822 capture was unavailable, and its nearest neighbour,
+# 20261120154221, is a revisit of the older bytes. Refusing the redirect turns that
+# substitution into a plain fetch failure, so fetchurl moves on to the next URL instead
+# of hashing the wrong file. `alternates` are other captures whose decoded bytes are the
+# same as the pin (checked by hash at the time of pinning), preferably from different
+# WARCs or crawls, so one unavailable storage node does not take out every URL. When
+# re-pinning, list a couple. The CDX index shows which captures share a digest.
+#
 # Both generations are pinned because both are in play and they are *identical* at the
 # platform layer: same `ws://localhost:<port>/v2/ipc`, same `{namespace,senderId,data}`
 # frame, same `port-for-web-server` default of 8008. v2 is what YouTube and Plex load;
@@ -40,9 +52,10 @@ let
   pins = builtins.fromJSON (builtins.readFile ./cast-receiver-sdk.json);
   fetch = name: pin: pkgs.fetchurl {
     inherit name;
-    url = "https://web.archive.org/web/${pin.snapshot}id_/${pin.upstream}";
+    urls = map (snapshot: "https://web.archive.org/web/${snapshot}id_/${pin.upstream}")
+      ([ pin.snapshot ] ++ pin.alternates or [ ]);
     inherit (pin) hash;
-    curlOptsList = [ "--compressed" ];
+    curlOptsList = [ "--compressed" "--max-redirs" "0" ];
   };
 in
 pkgs.runCommand "cast-receiver-sdk" { } ''

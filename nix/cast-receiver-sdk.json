@@ -2,11 +2,18 @@
   "cast_receiver.js": {
     "upstream": "https://www.gstatic.com/cast/sdk/libs/receiver/2.0.0/cast_receiver.js",
     "snapshot": "20261121085822",
-    "hash": "sha256-wkNV/b656h51YXM2ZrR0IQyowfBEeGTlN6qm4mGVH44="
+    "hash": "sha256-wkNV/b656h51YXM2ZrR0IQyowfBEeGTlN6qm4mGVH44=",
+    "alternates": [
+      "20261128060108",
+      "20261128104811"
+    ]
   },
   "cast_receiver_framework.js": {
     "upstream": "https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js",
     "snapshot": "20261123165355",
-    "hash": "sha256-gBjn0Wz8bQ9qEkVa+aZcvJLG4jAbpH0QWnnjWPhUKBE="
+    "hash": "sha256-gBjn0Wz8bQ9qEkVa+aZcvJLG4jAbpH0QWnnjWPhUKBE=",
+    "alternates": [
+      "20261121221656"
+    ]
   }
 }
