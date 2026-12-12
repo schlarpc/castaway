@@ -886,6 +886,12 @@
           androidComposition = pkgs.androidenv.composeAndroidPackages {
             platformVersions = [ "35" ];
             includeEmulator = true;
+            # Pinned, not "latest". The emulator ships netsim, the virtual Bluetooth
+            # controller `checks.android-bt` pairs over, so an emulator release is a
+            # change to the radio under test. 37.3.10 (in nixpkgs aa99475) breaks
+            # pairing: the phone lists the panel and the consent dialog never appears.
+            # Moving off this pin is issue #458.
+            emulatorVersion = "37.1.11";
             includeSystemImages = true;
             systemImageTypes = [ "google_apis" ];
             abiVersions = [ "x86_64" ];
