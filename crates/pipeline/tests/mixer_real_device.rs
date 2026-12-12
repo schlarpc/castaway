@@ -59,6 +59,8 @@ const ACCEPT_FLOOR: f64 = 0.97;
 fn a_44_1k_source_is_drained_in_real_time_by_a_real_device() {
     let selector = OutputSelector::new(OutputSelection::SystemDefault);
     let mixer = AudioMixer::new(output_factory(selector));
+    let passes = Arc::new(Passes::default());
+    mixer.add_tap(Arc::clone(&passes) as Arc<dyn MixTap>);
     let mut input = mixer.input(pipeline::mixer::Backpressure::Pull);
     input.format(SOURCE_RATE, CHANNELS).unwrap();
     let block = PcmBlock {
@@ -74,6 +76,7 @@ fn a_44_1k_source_is_drained_in_real_time_by_a_real_device() {
     }
 
     let before = mixer.counters();
+    let passes_from = passes.len();
     let started = Instant::now();
     let mut accepted = 0u64;
     while started.elapsed() < WINDOW {
@@ -99,7 +102,7 @@ fn a_44_1k_source_is_drained_in_real_time_by_a_real_device() {
         starvation_accounting(&window, share),
     );
     invented_is_negligible(&window);
-    emission_is_real_time(&window, elapsed);
+    emission_is_real_time(&passes.since(passes_from));
 }
 
 /// Fail unless the mixer always had something to take from this source (#337).
@@ -200,35 +203,155 @@ fn invented_is_negligible(window: &MixerCounters) {
     );
 }
 
+/// Every pass the mixer ran: when, and how many frames it handed the device.
+#[derive(Default)]
+struct Passes(Mutex<Vec<(Instant, usize)>>);
+
+impl MixTap for Passes {
+    fn mixed(&self, at: Instant, stereo: &[f32]) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((at, stereo.len() / usize::from(CHANNELS)));
+    }
+}
+
+impl Passes {
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    fn since(&self, from: usize) -> Vec<(Instant, usize)> {
+        self.0.lock().unwrap()[from..].to_vec()
+    }
+}
+
+/// The rate the mixer emitted at, as a share of [`RATE`]: the least-squares slope of the
+/// frames it had handed the device against when it handed them.
+///
+/// Not frames-between-two-instants over the time between them, which is what this file
+/// measured until #457 and what made the check flaky. The mixer does not emit smoothly. It
+/// paces to the device's queue, so it hands over the audio in bursts (several passes at
+/// nearly one instant, then a wait), and the real card and `snd-dummy` both take it in
+/// 4096-frame periods. A window cut at two arbitrary instants counts whole bursts, and a
+/// three-second window holds about 35 of them, so the reading moved in steps of about
+/// 2.8% with the window's phase. Measured on the dev box's real card, the old figure read
+/// 102.4% on most runs (the "+2.4% systematic offset" this file used to document as
+/// window lead) and 93.7-93.8% when a burst slipped past the closing instant, 147456
+/// against 135168 frames, exactly 36 against 33 periods. On the same runs this slope read
+/// 100.01% and 99.96%. Over 33 runs, quiet and under a 10% CPU quota, it read
+/// 99.90-100.19%.
+///
+/// A fit through every pass has no endpoint for a burst to fall either side of, so the
+/// phase stops mattering. A device whose clock runs slow still shows as a slope below
+/// one, which is the defect this measures (#175 read a third).
+fn emission_slope(passes: &[(Instant, usize)]) -> Option<f64> {
+    let t0 = passes.first()?.0;
+    let (mut n, mut sx, mut sy, mut sxx, mut sxy, mut frames) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for &(at, emitted) in passes {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            frames += emitted as f64;
+        }
+        let x = (at - t0).as_secs_f64();
+        n += 1.0;
+        sx += x;
+        sy += frames;
+        sxx += x * x;
+        sxy += x * frames;
+    }
+    let spread = n * sxx - sx * sx;
+    (spread > 0.0).then(|| (n * sxy - sx * sy) / spread / f64::from(RATE))
+}
+
+#[test]
+fn the_emission_slope_ignores_where_the_window_cuts_a_burst() {
+    // Synthetic, so it runs in every build: what the real device produces, bursts of
+    // passes against 4096-frame periods, read from windows starting at every phase.
+    let start = Instant::now();
+    let period = Duration::from_secs_f64(4096.0 / f64::from(RATE));
+    let bursty = |speed: f64, skip: usize| -> Vec<(Instant, usize)> {
+        (skip..skip + 35)
+            .flat_map(|burst| {
+                let at = start + period.mul_f64(burst as f64 / speed);
+                // Four passes a burst, microseconds apart, 1024 frames each.
+                (0..4u32).map(move |k| (at + Duration::from_micros(u64::from(k) * 50), 1024))
+            })
+            .collect()
+    };
+    for skip in 0..4 {
+        let real_time = emission_slope(&bursty(1.0, skip)).unwrap();
+        assert!(
+            (0.99..=1.01).contains(&real_time),
+            "phase {skip}: a device at real time read {real_time}"
+        );
+        let slow = emission_slope(&bursty(2.0 / 3.0, skip)).unwrap();
+        assert!(
+            (0.65..=0.68).contains(&slow),
+            "phase {skip}: a device at two thirds read {slow}"
+        );
+    }
+    assert_eq!(emission_slope(&[]), None);
+}
+
 /// Did the mixer emit at real time *against the device's own counter*?
 ///
 /// This is the term every in-crate pacing test holds correct by construction, and the
 /// whole reason this file exists: `mixer::tests`' `Recorder` derives `frames_played` from
 /// the wall clock, so a device whose clock ran fast or slow could not fail one of them.
 ///
-/// The band is ±5% rather than #204's proposed 1% for two reasons, and the second is the
-/// one worth knowing. The first is that this runs in a VM on a shared CI box, and a band
-/// that goes red under load is a band that stops being believed (#156).
-///
-/// The second is that the measurement has a **systematic offset of about +2.4%**, and it
-/// is not drift. `emitted` is sampled at two instants that fall wherever they fall inside
-/// a pass, and the mixer runs [`DEVICE_LEAD`](pipeline::mixer) ahead of the speakers — so
-/// a three-second window catches roughly one lead's worth of frames the device has been
-/// given but has not played. Measured at 102.4% on the dev box's real card and 102.4% in
-/// the VM's `snd-dummy`, which is what says it is the window and not either clock: two
-/// devices with nothing in common read the same figure to a tenth of a percent.
-///
-/// So the effective band is about −7%/+2.6%, and the check is still sharp in the
-/// direction that matters. A device counter running slow throttles emission
-/// proportionally — the #175 reading was a third — and nothing near that survives here.
-fn emission_is_real_time(window: &MixerCounters, elapsed: Duration) {
-    #[allow(clippy::cast_precision_loss)]
-    let emission = window.emitted as f64 / elapsed.as_secs_f64() / f64::from(RATE);
+/// The band stays ±5% rather than #204's proposed 1%: this runs in a VM on a shared CI
+/// box, and a band that goes red under load is a band that stops being believed (#156).
+/// With [`emission_slope`] it is now centred: readings sit within 0.2% of real time, so
+/// it is sharp in both directions rather than the −7%/+2.6% the window count left.
+fn emission_is_real_time(passes: &[(Instant, usize)]) {
+    let emission = emission_slope(passes).expect("the mixer ran no passes over the window");
     assert!(
         (0.95..=1.05).contains(&emission),
-        "the mixer emitted at {:.1}% of real time against the device's own counter; \
-         that counter and the wall disagree, which every input-side figure would miss",
-        emission * 100.0
+        "the mixer emitted at {:.1}% of real time against the device's own counter over {} \
+         passes; that counter and the wall disagree, which every input-side figure would \
+         miss",
+        emission * 100.0,
+        passes.len()
+    );
+}
+
+/// Why one attempt at a measurement could not be taken *on this box*, with the premise's
+/// own report. A value, not a panic: one sample of a box is not evidence about it (#378,
+/// whose `output_stream.rs` this mirrors).
+struct Unmeasurable(String);
+
+/// How many independent attempts the packet measurement gets before its premise becomes
+/// the report. Three, as in `output_stream.rs`.
+const MEASUREMENT_ATTEMPTS: usize = 3;
+
+/// Attempt a measurement until it is taken. Reds the run, with every refusal's reason,
+/// only when all of them were refused, so a box that can never measure still says so
+/// rather than passing having measured nothing.
+fn measured(what: &str, mut attempt: impl FnMut() -> Result<(), Unmeasurable>) {
+    let mut refused = Vec::new();
+    for n in 1..=MEASUREMENT_ATTEMPTS {
+        match attempt() {
+            Ok(()) => {
+                if !refused.is_empty() {
+                    println!(
+                        "{what}: measured on attempt {n} of {MEASUREMENT_ATTEMPTS}; {} earlier \
+                         attempt(s) could not",
+                        refused.len()
+                    );
+                }
+                return;
+            }
+            Err(Unmeasurable(why)) => {
+                println!("{what}: attempt {n} of {MEASUREMENT_ATTEMPTS} could not measure: {why}");
+                refused.push(format!("attempt {n}: {why}"));
+            }
+        }
+    }
+    panic!(
+        "{what}: all {MEASUREMENT_ATTEMPTS} attempts landed inside the premise, so this box \
+         cannot measure it; not a defect in the mixer, but nothing here was checked either. {}",
+        refused.join(" || ")
     );
 }
 
@@ -240,10 +363,16 @@ fn emission_is_real_time(window: &MixerCounters, elapsed: Duration) {
 /// A tap records exactly what the device was given, which catches both ways the device's
 /// clock can lie: a counter running fast drains the ring ahead of arrival and the output
 /// grows holes (audible share falls); a counter running slow throttles emission below
-/// real time (the tap's frame rate falls, and a live ring sheds against it).
+/// real time (the slope of the tap's frames falls, and a live ring sheds against it).
 #[test]
 #[ignore = "needs a real PipeWire sink"]
 fn a_packet_source_on_its_own_clock_survives_a_real_device() {
+    measured("a packet source against a real device", packet_source_once);
+}
+
+/// One attempt at [`a_packet_source_on_its_own_clock_survives_a_real_device`]: a fresh
+/// mixer, device and producer, measured through.
+fn packet_source_once() -> Result<(), Unmeasurable> {
     /// One ALAC packet, as AirPlay sends it.
     const PACKET: usize = 352;
 
@@ -259,6 +388,8 @@ fn a_packet_source_on_its_own_clock_survives_a_real_device() {
     let mixer = AudioMixer::new(output_factory(selector));
     let tap = Arc::new(Collect::default());
     mixer.add_tap(Arc::clone(&tap) as Arc<dyn MixTap>);
+    let passes = Arc::new(Passes::default());
+    mixer.add_tap(Arc::clone(&passes) as Arc<dyn MixTap>);
     let mut input = mixer.input(pipeline::mixer::Backpressure::Live);
     input.format(SOURCE_RATE, CHANNELS).unwrap();
 
@@ -291,11 +422,11 @@ fn a_packet_source_on_its_own_clock_survives_a_real_device() {
 
     std::thread::sleep(WARMUP);
     let from = tap.0.lock().unwrap().len();
+    let passes_from = passes.len();
     let before = mixer.counters();
-    let started = Instant::now();
     std::thread::sleep(WINDOW);
-    let elapsed = started.elapsed();
     let heard = tap.0.lock().unwrap()[from..].to_vec();
+    let window_passes = passes.since(passes_from);
     let window = mixer.counters().since(&before);
     stop.store(true, Ordering::Relaxed);
     let (sent, producing) = producer.join().unwrap();
@@ -305,25 +436,27 @@ fn a_packet_source_on_its_own_clock_survives_a_real_device() {
     // real gaps — which every assertion below would misattribute to the device's clock,
     // to the drain, or to #177 (#237). `nix/mixer-vm-test.nix` runs this on four
     // dedicated cores precisely because of this hazard; the check is what says so when
-    // that stops being enough.
+    // that stops being enough. A refusal rather than a panic, so a parked producer costs
+    // an attempt rather than the run.
     #[allow(clippy::cast_precision_loss)]
     let offered = sent as f64 * PACKET as f64 / producing.as_secs_f64();
-    assert!(
-        offered > f64::from(SOURCE_RATE) * 0.97,
-        "the producer only kept {offered:.0} frames/s of its {SOURCE_RATE} Hz schedule; \
-         it was made to wait, so the measurements below mean nothing"
-    );
+    if offered <= f64::from(SOURCE_RATE) * 0.97 {
+        return Err(Unmeasurable(format!(
+            "the producer only kept {offered:.0} frames/s of its {SOURCE_RATE} Hz schedule; \
+             it was made to wait, so the measurements below mean nothing"
+        )));
+    }
 
     let frames = heard.chunks_exact(usize::from(CHANNELS));
     let total = frames.len();
     let audible = frames.filter(|f| f.iter().any(|s| *s != 0.0)).count();
     let carried = audible as f64 / total as f64;
-    let emission = total as f64 / elapsed.as_secs_f64() / f64::from(RATE);
     println!(
-        "{audible}/{total} device frames carried audio ({:.1}%); \
-         emission at {:.1}% of real time; {window:?}",
+        "{audible}/{total} device frames carried audio ({:.1}%); emission at {:.2}% of real \
+         time over {} passes; {window:?}",
         carried * 100.0,
-        emission * 100.0
+        emission_slope(&window_passes).unwrap_or(0.0) * 100.0,
+        window_passes.len(),
     );
     assert!(
         carried > 0.97,
@@ -332,19 +465,12 @@ fn a_packet_source_on_its_own_clock_survives_a_real_device() {
          inventing silence it does not need",
         carried * 100.0
     );
-    assert!(
-        (0.95..=1.05).contains(&emission),
-        "the mixer emitted at {:.1}% of real time against the device's own counter; \
-         that counter and the wall disagree, which every input-side figure would miss",
-        emission * 100.0
-    );
+    emission_is_real_time(&window_passes);
 
-    // The same two properties from the mixer's own books rather than the tap's. They are
-    // worth having twice because they fail differently: the tap can only see zeros, and
-    // zeros the *source* sent look identical to zeros the mixer made up. These name
-    // which it was.
+    // The mixer's own books rather than the tap's. Worth having because they fail
+    // differently: the tap can only see zeros, and zeros the *source* sent look identical
+    // to zeros the mixer made up. These name which it was.
     invented_is_negligible(&window);
-    emission_is_real_time(&window, elapsed);
     assert_eq!(
         window.shed, 0,
         "the mixer shed {} frames from a source delivering at exactly real time; \
@@ -353,4 +479,5 @@ fn a_packet_source_on_its_own_clock_survives_a_real_device() {
          #177's signature, from the other side",
         window.shed
     );
+    Ok(())
 }
