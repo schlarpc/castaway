@@ -155,6 +155,49 @@ impl Published {
         Ok(())
     }
 
+    /// Whether silence a descheduled thread put in the tone's place could account for
+    /// `frames` of missing sound.
+    ///
+    /// Two threads can fail to keep the tone flowing, and each leaves its own count.
+    /// `starved` is the harness's *source* missing its schedule: the mixer found the
+    /// input empty and played silence for it. `invented` is the *mixer thread* missing
+    /// its own: the track reached a point the mix had not filled, and the stream filled
+    /// it rather than stall (#175). A healthy run has both at exactly 0, measured on
+    /// every run of these tests on a quiet box. Under load, checks that ran before this
+    /// premise reported the box as a defect: a 20 ms hole with 198 ms invented, no tone
+    /// at all with 592 ms invented, a peak of 0 with 515 ms invented, and (under a CPU
+    /// quota) 20 ms holes with 30-40 ms starved and nothing invented. That last case is
+    /// below [`Self::source_kept_up`]'s 50 ms bound, which is about placement, not about
+    /// what a gap of that size does to the middle of a tone.
+    ///
+    /// Only the explained part is excused, the rule [`invented_silence_explains`] applies
+    /// to placement: the silence must be at least as long as the sound that went missing.
+    /// A stream that loses sound with no silence counted still fails, and a box that
+    /// produces it on every attempt still reds the run through [`measured`].
+    fn silence_could_explain(&self, frames: u64, what: &str) -> Result<(), Unmeasurable> {
+        let starved = self.mixer.counters().starved;
+        let invented = self.audio.mix().invented();
+        let fill = starved.saturating_add(invented);
+        if fill_explains(fill, frames) {
+            return Err(Unmeasurable(format!(
+                "{what}, and {fill} frames ({:.3}s) of silence went in for descheduled \
+                 threads (starved={starved} invented={invented}), at least the {frames} \
+                 frames ({:.3}s) that would take, so this box could not measure it; not a \
+                 defect in the stream. {}",
+                fill as f64 / f64::from(RATE),
+                frames as f64 / f64::from(RATE),
+                self.sound_diagnostics()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Frames of track after a lead of `lead`: where a tone played after that lead can
+    /// be, and so how much invented silence it takes to push all of it out of the track.
+    fn track_after(&self, lead: Duration) -> u64 {
+        self.audio.mix().position().saturating_sub(frames_at(lead))
+    }
+
     /// Fail unless the encode thread kept draining the mix on its schedule.
     ///
     /// The premise of the live-edge bound, checked separately so a loaded box reports
@@ -951,6 +994,17 @@ fn sound_comes_back_once() -> Attempt<()> {
     let sound = decode_audio(file.path()).expect("an audio track");
     assert_eq!(sound.sample_rate, RATE);
     assert_eq!(sound.channels, 2);
+    // The premise before the silence assertion that rests on it: a mixer descheduled for
+    // the whole tone invents silence in its place, and the track decodes to nothing.
+    if sound.peak <= 0.2 {
+        let tone = state.track_after(Duration::from_millis(100));
+        if let Err(premise) = state.silence_could_explain(
+            tone,
+            &format!("the track decoded to a peak of {}", sound.peak),
+        ) {
+            return Attempt::Unmeasurable(premise);
+        }
+    }
     assert!(
         sound.peak > 0.2,
         "the track decoded to a peak of {}, which is silence; {}",
@@ -1101,6 +1155,17 @@ fn marker_blocks_line_up(
     // contention needed — and read as "the decode lost the bulk of the tone" while the
     // decode had in fact returned every sample there was. This says which of the two it is.
     let capacity = sound.mono.len().saturating_sub(onset) / block_len;
+    // Short only by what invented silence ahead of the tone pushed past the cut, that is
+    // the box (it moves the onset late by its own length). A shortfall the fill cannot
+    // account for is still #290's static mistake, and on a quiet box, which invents
+    // nothing, it still fails here.
+    if capacity < at_least {
+        let short = u64::try_from((at_least - capacity) * block_len).unwrap_or(u64::MAX);
+        state.silence_could_explain(
+            short,
+            &format!("the window carries only {capacity} of {at_least} marker blocks"),
+        )?;
+    }
     assert!(
         capacity >= at_least,
         "this window carries only {capacity} whole marker blocks after the onset, so it \
@@ -1190,6 +1255,52 @@ const QUIET: Duration = Duration::from_millis(250);
 /// the defect this test caught produced (74/109/207 ms, from a "session" driven inside
 /// the render loop).
 const PLACEMENT_SLACK: f64 = 0.06;
+
+/// Whether `fill` frames of silence can account for `missing` frames of sound: there was
+/// some, and at least as much as went missing. See
+/// [`Published::silence_could_explain`].
+fn fill_explains(fill: u64, missing: u64) -> bool {
+    fill > 0 && fill >= missing
+}
+
+#[test]
+fn the_missing_sound_premise_excuses_only_what_the_fill_accounts_for() {
+    // The three readings that first motivated it, all under one loaded `checks.test` run.
+    let window = u64::from(RATE) / 50;
+    assert!(
+        fill_explains(9507, window),
+        "198 ms of fill can hide a 20 ms hole"
+    );
+    assert!(
+        fill_explains(24729, 23872),
+        "515 ms of fill can replace a 497 ms tone"
+    );
+    assert!(
+        fill_explains(28433, 20768),
+        "592 ms of fill can replace a 433 ms tone"
+    );
+    assert!(
+        fill_explains(1440, window),
+        "30 ms of a starved source can hide a 20 ms hole"
+    );
+    // And what it must not excuse.
+    assert!(
+        !fill_explains(0, 0),
+        "a quiet box invents nothing, so nothing is excused"
+    );
+    assert!(
+        !fill_explains(0, window),
+        "a hole with no fill is the stream's own"
+    );
+    assert!(
+        !fill_explains(window - 1, window),
+        "less fill than the gap cannot have made it"
+    );
+    assert!(
+        !fill_explains(4800, 23872),
+        "100 ms of fill does not make a whole tone vanish"
+    );
+}
 
 /// Whether the silence the mixer invented can account for the tone landing where it did
 /// — the discriminator between "this box could not measure placement" and "the stream
@@ -1291,6 +1402,16 @@ fn tone_onset_once(scenario: Scenario) -> Attempt<f64> {
     }
     let file = playable(&state, segments);
     let sound = decode_audio(file.path()).unwrap();
+    // No tone at all is what a mixer descheduled from the onset to the cut looks like:
+    // the fill takes the tone's place. Premise first, as for the hole below.
+    if sound.onset.is_none() {
+        let lead = scenario.sound.unwrap_or_default();
+        if let Err(premise) =
+            state.silence_could_explain(state.track_after(lead), "no tone anywhere in the track")
+        {
+            return Attempt::Unmeasurable(premise);
+        }
+    }
     let onset = sound.onset.unwrap_or_else(|| {
         panic!(
             "no tone anywhere in the track. {}",
@@ -1308,6 +1429,16 @@ fn tone_onset_once(scenario: Scenario) -> Attempt<f64> {
     // placement assertion below cannot see them — `onset` is a first crossing and `peak`
     // a maximum.
     let quietest = sound.quietest_window.expect("the tone spans whole windows");
+    // A gap in the mixer's schedule mid-tone is a hole in the track, filled with invented
+    // silence: one 20 ms window of it is enough. Premise first.
+    if quietest <= 0.2 {
+        if let Err(premise) = state.silence_could_explain(
+            u64::from(RATE) / 50,
+            &format!("a 20 ms window inside the tone dropped to {quietest}"),
+        ) {
+            return Attempt::Unmeasurable(premise);
+        }
+    }
     assert!(
         quietest > 0.2,
         "a 20 ms window inside the tone dropped to {quietest}; the sound has a hole. {}",
