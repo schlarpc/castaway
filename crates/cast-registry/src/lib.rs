@@ -55,7 +55,7 @@ pub enum RegistryError {
         /// The app id being resolved.
         app_id: String,
         /// What went wrong. A string rather than a typed source: it crosses a
-        /// `spawn_blocking` boundary, and `ureq::Error` is large and not `Sync`.
+        /// `spawn_blocking` boundary, and `ureq::Error` is large.
         reason: String,
     },
     /// The app id is not eight hexadecimal digits, so it is not an app id and no

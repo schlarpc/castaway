@@ -74,16 +74,23 @@ async fn fetch(pairing_code: String) -> anyhow::Result<Option<ScreenId>> {
         // With no timeout — `ureq`'s default — one hung attempt parks this thread for the
         // rest of the process and eats the entire retry budget, so a launch that could
         // have resolved on attempt 2 never gets there.
-        let agent = ureq::builder().timeout(LOOKUP_TIMEOUT).build();
+        //
+        // A 404 is read from the status alone, so ureq's default of making 4xx/5xx an
+        // error (and dropping its body) is exactly what is wanted.
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(LOOKUP_TIMEOUT))
+            .build()
+            .new_agent();
         match agent
             .post(GET_SCREEN)
-            .send_form(&[("pairing_code", pairing_code.as_str())])
+            .send_form([("pairing_code", pairing_code.as_str())])
         {
-            Ok(response) => response
-                .into_string()
+            Ok(mut response) => response
+                .body_mut()
+                .read_to_string()
                 .map(Some)
                 .map_err(anyhow::Error::from),
-            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(ureq::Error::StatusCode(404)) => Ok(None),
             Err(e) => Err(anyhow::Error::from(e)),
         }
     })

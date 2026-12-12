@@ -206,10 +206,14 @@ impl Default for Registry {
 fn fetch_blocking(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
 
-    let agent = ureq::builder().timeout(timeout).build();
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .new_agent();
     let response = agent.get(url).call().map_err(|e| e.to_string())?;
     let mut body = Vec::new();
     response
+        .into_body()
         .into_reader()
         .take(MAX_BODY)
         .read_to_end(&mut body)

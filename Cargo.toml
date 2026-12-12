@@ -145,7 +145,18 @@ prost-build = "0.13"
 # --- networking / discovery ---
 mdns-sd = "0.20"
 # Blocking HTTP, used off-runtime via spawn_blocking (EasyList; the Lounge screen lookup).
-ureq = "2"
+#
+# Cargo.lock holds this at 3.5.2 and rustls at 0.23.47 on purpose. ureq 3.6 needs rustls
+# 0.23.48 or later, and 0.23.48 deprecates `rustls::crypto::ring::default_provider`
+# ("no support for post-quantum algorithms"). Every `builder_with_provider(ring)` in the
+# tree (see the tls section below) would then warn. Leaving `ring` is a decision about
+# that pin, not a side effect of a ureq bump, so `cargo update` past these two waits for it.
+#
+# ureq 3 makes 4xx/5xx an `Err(StatusCode)` and drops the body. The sites that act on a
+# status say why that default suits them: DLNA's HEAD probe, the Lounge screen and
+# SponsorBlock 404s, and AirServer's 200 check. GameStream does not use ureq at all, because ureq 3
+# cannot take a custom certificate verifier (proto-gamestream/src/http.rs).
+ureq = "3"
 # Scriptlet resources in tests, and the CKS response fields, which arrive base64
 # over a fixed keystream.
 base64 = "0.23"

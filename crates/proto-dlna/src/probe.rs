@@ -96,30 +96,32 @@ pub(crate) async fn probe(uri: &castaway_core::MediaUri) -> Verdict {
 
 /// The blocking half. Runs on a `spawn_blocking` thread.
 fn head(uri: &str) -> Verdict {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(PROBE_TIMEOUT)
-        // Both, and this is not belt-and-braces: `ureq`'s own docs say `timeout_connect`
-        // *wins* over `timeout` for the connect phase, and it defaults to 30 seconds. With
-        // only the overall timeout set, a URL pointing at an address that black-holes —
-        // which is the exact case this probe exists for — stalls the control point's
-        // `SetAVTransportURI` for half a minute before playing it anyway. Caught by the
-        // two `proto-dlna` end-to-end tests going from 6 ms to 30 s.
-        .timeout_connect(PROBE_TIMEOUT)
+    let agent = ureq::Agent::config_builder()
+        // End to end, *including* the connect. That is the property that matters: a URL
+        // pointing at an address that black-holes — the exact case this probe exists
+        // for — must not stall the control point's `SetAVTransportURI`. ureq 2 needed a
+        // separate `timeout_connect` for it (its 30 s connect default won over the overall
+        // timeout, caught by the two `proto-dlna` end-to-end tests going from 6 ms to
+        // 30 s); ureq 3's global timeout covers the connect phase itself.
+        .timeout_global(Some(PROBE_TIMEOUT))
         // A MediaServer that redirects is ordinary; a redirect *loop* must not eat the
         // whole budget before the timeout notices.
-        .redirects(4)
+        .max_redirects(4)
         // The same identity the fetch itself uses, so a server that varies its answer by
         // client — some do, to decide whether to transcode — describes to us the resource
         // it would actually serve us.
         .user_agent(castaway_core::MEDIA_USER_AGENT)
-        .build();
+        // 4xx/5xx stay errors (ureq's default): a HEAD has no body worth keeping, and the
+        // status alone is what the match below reads.
+        .build()
+        .new_agent();
 
     let response = match agent
         .head(uri)
         // Asked for the same reason the fetch asks: it is what marks this a renderer
         // rather than an anonymous GET, and some servers answer differently without it.
-        .set("getcontentFeatures.dlna.org", "1")
-        .set("transferMode.dlna.org", "Streaming")
+        .header("getcontentFeatures.dlna.org", "1")
+        .header("transferMode.dlna.org", "Streaming")
         .call()
     {
         Ok(response) => response,
@@ -137,7 +139,7 @@ fn head(uri: &str) -> Verdict {
         // is a rate limit that will have passed by the time the decoder asks, `5xx` is a
         // bad minute the decoder's own reconnect may get through. Refusing on any of those
         // is a cast that would have played, refused.
-        Err(ureq::Error::Status(code, _)) => {
+        Err(ureq::Error::StatusCode(code)) => {
             if code == 404 || code == 410 {
                 return Verdict::Missing(code);
             }
@@ -151,7 +153,11 @@ fn head(uri: &str) -> Verdict {
         Err(_) => return Verdict::Inconclusive,
     };
 
-    match response.header("Content-Type") {
+    match response
+        .headers()
+        .get(ureq::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
         Some(ct) => classify(ct),
         // No type at all. Legal, and common from the simplest servers.
         None => Verdict::Playable,
@@ -277,8 +283,8 @@ mod tests {
 
     /// The probe sits inside the control point's own SOAP call, so its ceiling is a
     /// correctness property and not a tuning preference: a phone waiting on
-    /// `SetAVTransportURI` decides the renderer is broken long before `ureq`'s 30-second
-    /// default connect timeout would return. TEST-NET-1 (RFC 5737) is routed nowhere, so
+    /// `SetAVTransportURI` decides the renderer is broken long before a 30-second connect
+    /// timeout (ureq 2's default, which once applied here) would return. TEST-NET-1 (RFC 5737) is routed nowhere, so
     /// the connect hangs rather than being refused — which is what tells the two timeouts
     /// apart. Generous bound: it distinguishes 3 s from 30 s and nothing finer, and in a
     /// sandbox with no network at all it simply fails fast.

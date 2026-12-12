@@ -434,7 +434,10 @@ fn serial_u64(raw: &[u8]) -> Option<u64> {
 pub fn fetch_blocking(timeout: Duration) -> Result<Vec<u8>, ReplayError> {
     use std::io::Read as _;
 
-    let agent = ureq::builder().timeout(timeout).build();
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .new_agent();
     let response = agent
         .get(CRL_URL)
         .call()
@@ -442,7 +445,7 @@ pub fn fetch_blocking(timeout: Duration) -> Result<Vec<u8>, ReplayError> {
         .map_err(|e| ReplayError::Http(format!("fetching the Cast CRL: {e}")))?;
 
     let mut body = Vec::new();
-    let mut reader = response.into_reader().take(MAX_CRL_BYTES);
+    let mut reader = response.into_body().into_reader().take(MAX_CRL_BYTES);
     reader
         .read_to_end(&mut body)
         .map_err(|e| ReplayError::Http(format!("reading the Cast CRL: {e}")))?;

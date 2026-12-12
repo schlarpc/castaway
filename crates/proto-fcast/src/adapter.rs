@@ -960,18 +960,19 @@ fn rewrite_playlist_items(
 async fn fetch_playlist(url: &str) -> Result<String, String> {
     let url = url.to_owned();
     tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(PLAYLIST_TIMEOUT)
-            // Both, for the reason `proto-dlna` documents: `timeout_connect` wins over
-            // `timeout` for the connect phase and defaults to thirty seconds, so a URL
-            // pointing at a black hole would stall the sender's `play` for half a minute.
-            .timeout_connect(PLAYLIST_TIMEOUT)
-            .redirects(4)
+        // ureq 3's global timeout covers the connect phase too, so the separate
+        // `timeout_connect` ureq 2 needed (its connect default of thirty seconds won over
+        // the overall timeout, as `proto-dlna` documents) is no longer a trap here.
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(PLAYLIST_TIMEOUT))
+            .max_redirects(4)
             .user_agent(castaway_core::MEDIA_USER_AGENT)
-            .build();
+            .build()
+            .new_agent();
         let response = agent.get(&url).call().map_err(|e| e.to_string())?;
         let mut body = String::new();
-        let mut reader = std::io::Read::take(response.into_reader(), PLAYLIST_MAX_BYTES);
+        let mut reader =
+            std::io::Read::take(response.into_body().into_reader(), PLAYLIST_MAX_BYTES);
         std::io::Read::read_to_string(&mut reader, &mut body).map_err(|e| e.to_string())?;
         Ok(body)
     })

@@ -78,25 +78,30 @@ pub fn default_db_path() -> PathBuf {
 /// [`ReplayError::Response`] if the body is not a SQLite database or exceeds
 /// [`MAX_DB_BYTES`], and [`ReplayError::Cache`] if it cannot be written.
 pub fn fetch_to(dest: &Path, timeout: Duration) -> Result<u64, ReplayError> {
-    let response = ureq::builder()
-        .timeout(timeout)
-        // The recovered request sets NoLessSafeRedirectPolicy. ureq's default is to
-        // follow redirects but never downgrade https→http, which is the same rule.
-        .redirects(4)
+    // A 4xx/5xx comes back as `Err` with its body discarded (ureq 3's default, and
+    // what ureq 2's `Error::Status` amounted to here): a refusal is not a database.
+    let response = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        // The recovered request sets NoLessSafeRedirectPolicy: follow redirects, but
+        // never from https down to http. `URL` is https and `https_only` is checked on
+        // every hop, so that is the rule exactly.
+        .https_only(true)
+        .max_redirects(4)
         .build()
+        .new_agent()
         .post(URL)
-        .set("Content-Type", "application/json")
-        .set("AD-Redirect-Supported", "1")
-        .set("AD-Db-Schema-Version", SCHEMA_VERSION)
-        .set("User-Agent", USER_AGENT)
-        .send_bytes(b"[]")
+        .header("Content-Type", "application/json")
+        .header("AD-Redirect-Supported", "1")
+        .header("AD-Db-Schema-Version", SCHEMA_VERSION)
+        .header("User-Agent", USER_AGENT)
+        .send(&b"[]"[..])
         .map_err(|e| ReplayError::Http(format!("POST {URL}: {e}")))?;
 
+    // A 2xx/3xx other than 200 still arrives as `Ok`, and is still not a database.
     if response.status() != 200 {
         return Err(ReplayError::Http(format!(
-            "{URL} answered {} {}",
-            response.status(),
-            response.status_text()
+            "{URL} answered {}",
+            response.status()
         )));
     }
 
@@ -104,6 +109,7 @@ pub fn fetch_to(dest: &Path, timeout: Duration) -> Result<u64, ReplayError> {
     // panel has finite memory and disk.
     let mut body = Vec::new();
     response
+        .into_body()
         .into_reader()
         .take(MAX_DB_BYTES + 1)
         .read_to_end(&mut body)

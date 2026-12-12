@@ -1027,15 +1027,16 @@ fn fetch_blocking(ts: i64, timeout: Duration) -> Result<Vec<u8>, ReplayError> {
     use std::io::Read as _;
 
     let request = api::request(ts)?;
-    let agent = ureq::builder()
-        .timeout(timeout)
-        .tls_config(Arc::new(pinned_tls_config()?))
-        .build();
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .tls_config(pinned_tls_config()?)
+        .build()
+        .new_agent();
 
     let response = agent
         .get(&request.url)
-        .set("User-Agent", request.user_agent)
-        .set(request.api_key.0, request.api_key.1)
+        .header("User-Agent", request.user_agent)
+        .header(request.api_key.0, request.api_key.1)
         .call()
         // `ureq::Error` is large; flatten it here rather than carry it outward.
         .map_err(|e| ReplayError::Http(e.to_string()))?;
@@ -1043,7 +1044,7 @@ fn fetch_blocking(ts: i64, timeout: Duration) -> Result<Vec<u8>, ReplayError> {
     // Bounded: the body is a handful of certificates, and this is a third party's
     // endpoint — an unbounded read would let a bad day upstream exhaust the panel.
     let mut body = Vec::new();
-    let mut reader = response.into_reader().take(MAX_RESPONSE_BYTES);
+    let mut reader = response.into_body().into_reader().take(MAX_RESPONSE_BYTES);
     std::io::Read::read_to_end(&mut reader, &mut body)
         .map_err(|e| ReplayError::Http(format!("reading the CKS response: {e}")))?;
     Ok(body)
@@ -1055,20 +1056,31 @@ fn fetch_blocking(ts: i64, timeout: Duration) -> Result<Vec<u8>, ReplayError> {
 /// (`CURLOPT_CAINFO`/`CAPATH` both `NULL`, anchors injected through
 /// `CURLOPT_SSL_CTX_FUNCTION`). It also means this path does not depend on the
 /// Windows deploy target having a usable root store.
-fn pinned_tls_config() -> Result<rustls::ClientConfig, ReplayError> {
+///
+/// Each root is loaded into a rustls store here before ureq sees it, because ureq
+/// *skips* a certificate it cannot parse as a trust anchor — a corrupted pin would
+/// otherwise surface as a handshake failure against the live endpoint, not as an error
+/// naming the pin. The provider is named for the reason the workspace manifest gives:
+/// ureq would otherwise take the process default or aws-lc-rs, and this tree is `ring`.
+fn pinned_tls_config() -> Result<ureq::tls::TlsConfig, ReplayError> {
+    let ders = crate::pem::decode_all(PINNED_ROOTS_PEM, "CERTIFICATE")?;
     let mut roots = rustls::RootCertStore::empty();
-    for der in crate::pem::decode_all(PINNED_ROOTS_PEM, "CERTIFICATE")? {
+    for der in &ders {
         roots
-            .add(rustls::pki_types::CertificateDer::from(der))
+            .add(rustls::pki_types::CertificateDer::from(der.as_slice()))
             .map_err(|e| ReplayError::Http(format!("pinned root is not usable: {e}")))?;
     }
     if roots.is_empty() {
         return Err(ReplayError::Http("no pinned roots were loaded".into()));
     }
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| ReplayError::Http(format!("building the CKS TLS config: {e}")))
-        .map(|b| b.with_root_certificates(roots).with_no_client_auth())
+    let certs: Vec<_> = ders
+        .iter()
+        .map(|der| ureq::tls::Certificate::from_der(der).to_owned())
+        .collect();
+    Ok(ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)))
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .build())
 }
 
 /// The local clock as Unix seconds.
@@ -1403,6 +1415,19 @@ mod tests {
     fn the_pinned_roots_load() {
         let config = pinned_tls_config();
         assert!(config.is_ok(), "{:?}", config.err());
+        let config = config.unwrap();
+        // Every pinned root, and nothing else: not ureq's default webpki bundle, and not
+        // a store that silently dropped a pin it could not parse.
+        let pinned = crate::pem::decode_all(PINNED_ROOTS_PEM, "CERTIFICATE").unwrap();
+        assert!(!pinned.is_empty());
+        let ureq::tls::RootCerts::Specific(roots) = config.root_certs() else {
+            panic!("the CKS path must trust only the pinned roots");
+        };
+        let roots: Vec<&[u8]> = roots.iter().map(ureq::tls::Certificate::der).collect();
+        let pinned: Vec<&[u8]> = pinned.iter().map(Vec::as_slice).collect();
+        assert_eq!(roots, pinned);
+        assert_eq!(config.provider(), ureq::tls::TlsProvider::Rustls);
+        assert!(!config.disable_verification());
     }
 
     /// With the network off, the backoff must never gate the table.

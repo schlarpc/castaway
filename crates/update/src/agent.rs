@@ -1246,37 +1246,39 @@ impl Release {
 /// window is ninety minutes wide, so a download that cannot finish inside this was never
 /// going to finish inside the window either.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// Separately, because `ureq`'s connect phase has its own thirty-second default that the
-/// overall timeout does not govern — the same trap `proto-dlna` documents.
+/// Separately, and tighter: a host that never completes the connection (TCP and TLS) is
+/// not a slow download, and should not hold the night's attempt for half an hour.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// An honest User-Agent. The panel makes one HTTPS request a night; saying what it is
 /// costs nothing and is most of the difference between a kiosk and something furtive.
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(REQUEST_TIMEOUT)
-        .timeout_connect(CONNECT_TIMEOUT)
-        .redirects(8)
+    ureq::Agent::config_builder()
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .max_redirects(8)
         .user_agent(concat!(
             "castaway/",
             env!("CARGO_PKG_VERSION"),
             " (+https://github.com/schlarpc/castaway; auto-update)"
         ))
         .build()
+        .new_agent()
 }
 
 fn fetch_latest(source: &ReleaseSource) -> Result<Release, UpdateError> {
     let url = source.latest_url();
     let body = agent()
         .get(&url)
-        .set("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|source| UpdateError::Http {
             url: url.clone(),
             source: Box::new(source),
         })?;
     let mut text = String::new();
-    body.into_reader()
+    body.into_body()
+        .into_reader()
         .take(1024 * 1024)
         .read_to_string(&mut text)
         .map_err(|source| UpdateError::Io {
@@ -1297,6 +1299,7 @@ fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
         })?;
     let mut bytes = Vec::new();
     response
+        .into_body()
         .into_reader()
         .take(limit)
         .read_to_end(&mut bytes)
@@ -1344,7 +1347,7 @@ fn download_to(
         source,
     })?;
     let mut hasher = sha2::Sha256::new();
-    let mut reader = response.into_reader().take(size);
+    let mut reader = response.into_body().into_reader().take(size);
     const CHUNK: usize = 256 * 1024;
     let mut buffer = vec![0u8; CHUNK];
     let mut written = 0u64;

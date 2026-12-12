@@ -71,6 +71,9 @@ const NOISE_FLOOR: &[&str] = &[
     "hyper=info",
     "h2=info",
     "ureq=info",
+    // ureq 3 split its wire state machine into its own crate, which logs under its own
+    // target — per request line and per header block at `debug`.
+    "ureq_proto=info",
     // Per audio packet.
     "symphonia=info",
     // Per mDNS query and per response — and this one is not theoretical: with only DLNA

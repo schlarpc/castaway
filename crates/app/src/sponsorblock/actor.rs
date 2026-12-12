@@ -294,17 +294,17 @@ async fn skip(
 
 // --- blocking HTTP, kept off the runtime (ground rule 4) ---
 
-// `ureq::Error` is 272 bytes, so it is flattened into `anyhow` inside each closure rather
+// `ureq::Error` is large, so it is flattened into `anyhow` inside each closure rather
 // than carried out through the `Result` (clippy's `result_large_err`).
 async fn post(url: &str, body: String) -> anyhow::Result<String> {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let response = request_agent()
+        let mut response = request_agent()
             .post(&url)
-            .set("Content-Type", "application/x-www-form-urlencoded")
-            .send_string(&body)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(&body)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(response.into_string()?)
+        Ok(response.body_mut().read_to_string()?)
     })
     .await?
 }
@@ -323,8 +323,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// connection that went away without saying so.
 const CHANNEL_READ_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// 4xx/5xx stay errors (ureq's default, and their bodies are dropped): `get` reads a 404
+/// from the status alone, and nothing here wants an error page's text.
 fn request_agent() -> ureq::Agent {
-    ureq::builder().timeout(REQUEST_TIMEOUT).build()
+    ureq::Agent::config_builder()
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .build()
+        .new_agent()
 }
 
 /// `Ok(None)` for a 404 — "no segments for this video", not a failure.
@@ -333,11 +338,11 @@ async fn get(url: &str) -> anyhow::Result<Option<String>> {
     tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
         match request_agent()
             .get(&url)
-            .set("User-Agent", USER_AGENT)
+            .header("User-Agent", USER_AGENT)
             .call()
         {
-            Ok(response) => Ok(Some(response.into_string()?)),
-            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Ok(mut response) => Ok(Some(response.body_mut().read_to_string()?)),
+            Err(ureq::Error::StatusCode(404)) => Ok(None),
             Err(e) => Err(anyhow::anyhow!("{e}")),
         }
     })
@@ -355,10 +360,13 @@ fn stream_channel(query: &str, out: &mpsc::Sender<LoungeCommand>) {
     use std::io::Read as _;
 
     let url = format!("{LOUNGE}/bc/bind?{query}");
-    let agent = ureq::builder()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(CHANNEL_READ_TIMEOUT)
-        .build();
+    // A per-read timeout and no overall one: the channel is meant to stay open, and only
+    // silence between reads means it has gone away.
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(CHANNEL_READ_TIMEOUT))
+        .build()
+        .new_agent();
     let response = match agent.get(&url).call() {
         Ok(response) => response,
         Err(e) => {
@@ -366,7 +374,7 @@ fn stream_channel(query: &str, out: &mpsc::Sender<LoungeCommand>) {
             return;
         }
     };
-    let mut reader = response.into_reader();
+    let mut reader = response.into_body().into_reader();
     // Bytes, not a String, and that is the whole point. The framing is *character*
     // counted, and `String::from_utf8_lossy` over an arbitrary 8192-byte read boundary
     // replaces a split multi-byte sequence with U+FFFD — one character where there should

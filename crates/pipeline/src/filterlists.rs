@@ -447,13 +447,17 @@ fn looks_like_a_filter_list(text: &str) -> bool {
 }
 
 fn fetch(url: &str) -> Result<String, String> {
-    ureq::builder()
-        .timeout(Duration::from_secs(20))
+    // `read_to_string` keeps ureq 2's `into_string` cap (10 MB, an error past it), and
+    // a 4xx/5xx is still an error, which is what a filter-list fetch wants.
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
         .build()
+        .new_agent()
         .get(url)
         .call()
         .map_err(|e| e.to_string())?
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .map_err(|e| e.to_string())
 }
 
