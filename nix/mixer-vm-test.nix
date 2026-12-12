@@ -59,6 +59,10 @@ pkgs.testers.runNixOSTest {
     # rarely to reproduce on demand, so every run records them.
     systemd.user.services.wireplumber.environment.WIREPLUMBER_DEBUG =
       "I,s-monitors:D,s-device:D,m-reserve-device:D";
+    # Journal only, not the serial console: see the same line in bluetooth-vm-test.nix,
+    # where trace-level WirePlumber through a 115200-baud emulated UART stalled a vCPU
+    # for 21 s. The dump below reads the journal by unit, so nothing it needs is lost.
+    services.journald.settings.Journal.MaxLevelConsole = pkgs.lib.mkForce "info";
 
     users.users.tester = {
       isNormalUser = true;

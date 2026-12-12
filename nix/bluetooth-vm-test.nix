@@ -182,6 +182,17 @@ pkgs.testers.runNixOSTest {
     # bluetoothd refusing the profile several steps later, so this test would rather pay
     # for a noisy journal than diagnose that from the far end again.
     systemd.user.services.wireplumber.environment.WIREPLUMBER_DEBUG = "5";
+    # …in the *journal*, which is where the failure dumps below read it from (by its
+    # user-unit field), and not on the serial console. The NixOS test instrumentation
+    # forwards every journal priority to ttyS0 (`MaxLevelConsole=debug`), and ttyS0 is an
+    # emulated 16550 at 115200 baud, drained a byte per VM exit. Level 5 is hundreds of
+    # lines a second when the bluez monitor starts. On the 2026-12-12 scheduled run that
+    # held a vCPU for 21 s (`rcu_preempt detected expedited stalls`, `clocksource: Long
+    # readout interval`, wireplumber's trace interleaved through the stall report), and the
+    # test driver's shell into the guest died with it: `[Errno 32] Broken pipe` in the
+    # A2DP audio subtest. WirePlumber journals D and T at priority 7, so `info` keeps them
+    # off the wire and in the journal.
+    services.journald.settings.Journal.MaxLevelConsole = pkgs.lib.mkForce "info";
 
     # 2 GB ran everything up to the audio; the correlation is what wanted more. Its search
     # window is the whole recording, so the FFT is sized to the next power of two above
