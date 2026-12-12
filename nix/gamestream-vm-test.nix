@@ -53,7 +53,7 @@ pkgs.testers.runNixOSTest {
     # The GameStream host. Plain nixpkgs Sunshine — the point is that nothing about it
     # is ours.
     host = { ... }: {
-      environment.systemPackages = [ pkgs.sunshine ];
+      environment.systemPackages = [ pkgs.sunshine pkgs.jq ];
       # Sunshine binds a spread of ports and the client dials several of them; the
       # firewall is off rather than enumerated because a missed port here would look
       # exactly like a protocol bug.
@@ -111,6 +111,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = { nodes, ... }: ''
+    import json
     import re
 
     start_all()
@@ -139,29 +140,38 @@ pkgs.testers.runNixOSTest {
             f"gs-probe-run {host_ip} --pin ${pin} --state-dir /var/lib/gs "
             "--launch Desktop > /tmp/probe.log 2>&1 &"
         )
-        # The PIN is submitted on a retry loop rather than once, because Sunshine's
-        # pin handler acts on whatever pairing session is *currently* in flight — with
-        # none, it is a silent no-op. There is no event to wait for that reliably means
-        # "the request has arrived" (its log line for the parked request is not
-        # distinctive), so this posts until the client says it worked.
-        paired = False
-        for _ in range(45):
-            host.succeed(
-                "curl -sk -u ${webUser}:${webPass} -X POST "
-                "-H 'Content-Type: application/json' "
-                "-d '{\"pin\":\"${pin}\",\"name\":\"castaway-test\"}' "
-                "https://localhost:47990/api/pin > /tmp/pin-reply.json || true"
+        # The PIN goes to the pairing request that is actually waiting, by its id.
+        # Sunshine 2026.9 keys pending pairings by a server-generated `pairing_id`
+        # (32 hex), lists them at `GET /api/pin`, and refuses a `POST /api/pin` without
+        # one (`pairing_id must contain exactly 32 hexadecimal characters`). Before that
+        # the handler acted on whatever session was in flight, and this posted blind on a
+        # retry loop because nothing said "the request has arrived". The listing does,
+        # so it is waited for, and its address must be the client's, which proves the
+        # parked request is ours rather than any request. Plain `curl` sends no Origin or
+        # Referer, which Sunshine's CSRF check treats as a non-browser client.
+        api = "curl -sk -u ${webUser}:${webPass} https://localhost:47990/api/pin"
+        client_ip = "${nodes.client.networking.primaryIPAddress}"
+        try:
+            listing = host.wait_until_succeeds(
+                f"{api} | jq -e '.pairings | length > 0' >/dev/null && {api}",
+                timeout=60,
             )
-            if "0" != client.succeed(
-                "grep -c 'paired, and the host' /tmp/probe.log || true"
-            ).strip():
-                paired = True
-                break
-            client.sleep(2)
-        if not paired:
+        except Exception:
             print(client.succeed("cat /tmp/probe.log || true"))
-            print(host.succeed("cat /tmp/pin-reply.json || true"))
             print(host.succeed("journalctl -u sunshine --no-pager | tail -30 || true"))
+            raise
+        print(listing)
+        pending = json.loads(listing)["pairings"]
+        assert len(pending) == 1, f"one client is pairing, so one request: {pending}"
+        assert client_ip in pending[0]["address"], (
+            f"the parked request is not from the client ({client_ip}): {pending[0]}"
+        )
+        reply = host.succeed(
+            f"{api} -X POST -H 'Content-Type: application/json' "
+            f"-d '{{\"pairing_id\":\"{pending[0]['id']}\",\"pin\":\"${pin}\",\"name\":\"castaway-test\"}}'"
+        )
+        print(reply)
+        assert json.loads(reply).get("status") is True, f"Sunshine refused the PIN: {reply}"
 
         try:
             client.wait_until_succeeds(
