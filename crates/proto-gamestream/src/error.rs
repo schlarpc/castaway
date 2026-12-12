@@ -16,6 +16,22 @@ pub enum GameStreamError {
     #[error("NVHTTP transport error: {0}")]
     Http(String),
 
+    /// A socket operation under an NVHTTP request failed: the host could not be
+    /// resolved or reached, the TLS handshake (including the pinned-certificate check)
+    /// failed, or the connection broke or timed out mid-exchange.
+    #[error("NVHTTP {stage} failed: {source}")]
+    Transport {
+        /// Which step of the exchange failed.
+        stage: crate::http::Stage,
+        /// The underlying I/O error (a rustls error arrives wrapped in one).
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The host answered with bytes that are not an HTTP/1.1 response we accept.
+    #[error("NVHTTP response malformed: {0}")]
+    Wire(#[from] crate::http::WireError),
+
     /// NVHTTP answered, but the XML was not the shape the API promises.
     #[error("NVHTTP response did not parse: {0}")]
     Xml(String),

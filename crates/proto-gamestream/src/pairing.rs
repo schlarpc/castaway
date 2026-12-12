@@ -150,6 +150,9 @@ pub struct AwaitingPairedFlag {
     server: PairedServer,
 }
 
+/// Phase 1's `phrase=` value — the one round trip the host holds open on a person.
+pub const GET_SERVER_CERT: &str = "getservercert";
+
 /// Begin a pairing attempt. Returns the phase-1 request (`phrase=getservercert`) and
 /// the state that understands its response.
 ///
@@ -169,7 +172,7 @@ pub fn start(
 
     let request = PhaseRequest {
         param: ("clientcert", hex_encode(identity.cert_pem().as_bytes())),
-        phrase: Some("getservercert"),
+        phrase: Some(GET_SERVER_CERT),
         extra: vec![("salt", hex_encode(&seed.salt))],
     };
     let state = AwaitingServerCert {

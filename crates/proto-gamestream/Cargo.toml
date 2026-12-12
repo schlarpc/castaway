@@ -18,7 +18,6 @@ async-trait.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "rt", "macros", "sync", "time"] }
 quick-xml.workspace = true
 serde.workspace = true
-ureq.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
 time.workspace = true

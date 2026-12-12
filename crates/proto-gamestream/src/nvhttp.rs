@@ -16,7 +16,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::error::GameStreamError;
-use crate::pairing::{hex_encode, PhaseRequest};
+use crate::pairing::{hex_encode, PhaseRequest, GET_SERVER_CERT};
 
 /// Default NVHTTP plaintext port. The TLS port is read from `/serverinfo`, never
 /// assumed — Sunshine derives it from a configurable base port.
@@ -35,6 +35,19 @@ pub enum Transport {
     Tls,
 }
 
+/// Who the answer to a request is waiting on — which decides whether the transport may
+/// time the wait out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Responder {
+    /// The host software alone. Bounded: a host that goes quiet is a dead host.
+    Host,
+    /// A person. Pairing phase 1 (`getservercert`) is held open by Sunshine until
+    /// someone types the PIN into its web UI, so there is no deadline to set that is
+    /// not also a guess at how far away the host is — moonlight-qt sends it with no
+    /// timeout for the same reason.
+    Person,
+}
+
 /// A built NVHTTP request: everything but the host and the socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -42,6 +55,8 @@ pub struct Request {
     pub transport: Transport,
     /// Path and query, e.g. `/applist?uniqueid=…`.
     pub path_and_query: String,
+    /// Who the answer waits on.
+    pub responder: Responder,
 }
 
 /// The client's stable identity string in every request. Moonlight uses the lowercase
@@ -97,6 +112,7 @@ impl RequestBuilder {
         Request {
             transport,
             path_and_query: format!("/serverinfo?{}", self.prefix(uuid)),
+            responder: Responder::Host,
         }
     }
 
@@ -121,9 +137,16 @@ impl RequestBuilder {
         q.push_str(phase.param.0);
         q.push('=');
         q.push_str(&phase.param.1);
+        // Phase 1 is the one the host holds open until the PIN is typed.
+        let responder = if phase.phrase == Some(GET_SERVER_CERT) {
+            Responder::Person
+        } else {
+            Responder::Host
+        };
         Request {
             transport,
             path_and_query: format!("/pair?{q}"),
+            responder,
         }
     }
 
@@ -133,6 +156,7 @@ impl RequestBuilder {
         Request {
             transport: Transport::Tls,
             path_and_query: format!("/applist?{}", self.prefix(uuid)),
+            responder: Responder::Host,
         }
     }
 
@@ -169,6 +193,7 @@ impl RequestBuilder {
         Request {
             transport: Transport::Tls,
             path_and_query: format!("/{verb}?{q}"),
+            responder: Responder::Host,
         }
     }
 
@@ -178,6 +203,7 @@ impl RequestBuilder {
         Request {
             transport: Transport::Tls,
             path_and_query: format!("/cancel?{}", self.prefix(uuid)),
+            responder: Responder::Host,
         }
     }
 }
@@ -755,6 +781,30 @@ mod tests {
             "/pair?uniqueid=ff00&uuid=uu&devicename=roth&updateState=1\
              &phrase=getservercert&salt=aabb&clientcert=30820"
         );
+    }
+
+    #[test]
+    fn only_pairing_phase_one_waits_on_a_person() {
+        // Sunshine holds `getservercert` open until the PIN is typed; any timeout on
+        // it is a guess at how long a walk across the room takes. Everything else is
+        // the host alone and must be bounded.
+        let b = RequestBuilder::new(UniqueId::new("ff00"));
+        let phase = |phrase| PhaseRequest {
+            param: ("x", "y".into()),
+            phrase,
+            extra: vec![],
+        };
+        let p1 = b.pair(&phase(Some(GET_SERVER_CERT)), Transport::Plain, "uu");
+        assert_eq!(p1.responder, Responder::Person);
+        for req in [
+            b.pair(&phase(None), Transport::Plain, "uu"),
+            b.pair(&phase(Some("pairchallenge")), Transport::Tls, "uu"),
+            b.server_info(Transport::Plain, "uu"),
+            b.app_list("uu"),
+            b.cancel("uu"),
+        ] {
+            assert_eq!(req.responder, Responder::Host, "{}", req.path_and_query);
+        }
     }
 
     #[test]
