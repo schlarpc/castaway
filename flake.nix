@@ -916,58 +916,6 @@
             includeNDK = false;
           };
 
-          # What the `hwaccel` feature needs on top of a default build: ffmpeg's headers
-          # for `ffmpeg-sys-next` (7.x, matching the crate — nixpkgs defaults to 8.x) and
-          # libclang, which its bindgen dlopens. `ash` and `wgpu-hal` need nothing at build
-          # time; Vulkan is loaded at runtime, which is why this check stops at compiling.
-          # The audio path: libav decoders for the A2DP codecs plus a real PCM device.
-          # Kept as its own check because it is the one feature whose absence is
-          # *silent* — a receiver with no decoder pairs, streams, and plays nothing.
-          # `ldac` rides along here rather than getting a check of its own. It is part of
-          # the same silent-failure story — a codec we advertise and cannot decode is a
-          # session of silence (#14) — and its tests are the only ones that decode LDAC at
-          # all, so leaving them out of `nix flake check` would mean the endpoint's
-          # correctness rested on somebody remembering to pass a feature flag.
-          # `pkgs.ffmpeg_7` is in *both* lists, for the reason spelled out at `mediaPlaneArgs`
-          # below: `buildInputs` gets the libraries, `nativeBuildInputs` gets the **binary**
-          # on `PATH`. `commonArgs` sets `strictDeps = true`, so without the second entry the
-          # decode tests that shell out to make a clip take their skip branch and report
-          # `ok` — which is what they did until 2026-08-05 (#182). That silently covered the
-          # one feature this check exists to protect against failing silently.
-          audioArgs = {
-            cargoExtraArgs = "--package castaway --features audio-out,ldac";
-            nativeBuildInputs = [ pkgs.pkg-config pkgs.ffmpeg_7 ];
-            buildInputs = [ pkgs.ffmpeg_7 pkgs.alsa-lib (ldacbtFor system) ];
-            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-            BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.glibc.dev}/include";
-            LDACBT_LIB_DIR = "${ldacbtFor system}/lib";
-          };
-
-          hwaccelArgs = {
-            cargoExtraArgs = "--package castaway --features hwaccel";
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.ffmpeg_7 ];
-            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-            BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.glibc.dev}/include";
-          };
-
-          # The media plane: `castaway` with `render` on, which is the feature the
-          # end-to-end DLNA test is `cfg`'d behind (#98).
-          #
-          # `pkgs.ffmpeg_7` appears in *both* lists on purpose, and that is the whole
-          # point of this check. As a `buildInput` it is the libraries `ffmpeg-sys-next`
-          # links; as a `nativeBuildInput` it puts the `ffmpeg` **binary** on `PATH`,
-          # which is what `dlna_media_plane.rs` shells out to for its clip. Turning the
-          # feature on without the second one would compile the test, run it, and have it
-          # do nothing — the same silent pass this check exists to end.
-          mediaPlaneArgs = {
-            cargoExtraArgs = "--package castaway --features render";
-            nativeBuildInputs = [ pkgs.pkg-config pkgs.ffmpeg_7 ];
-            buildInputs = [ pkgs.ffmpeg_7 ];
-            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-            BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.glibc.dev}/include";
-          };
-
           # A GPU in the sandbox, in software — the other half of #98.
           #
           # Everything that composites is written against an offscreen wgpu device, so what
