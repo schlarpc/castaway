@@ -1168,6 +1168,12 @@
           # group, with what it experiences read off its own supplicant's log.
           miracast-goneg-vm = import ./nix/miracast-goneg-vm-test.nix { inherit pkgs self; };
 
+          # MICE end to end against gnome-network-displays (#412): a real, independent
+          # [MS-MICE] source finding us by `_display._tcp`, handing off over 7250 and
+          # streaming from a real encoder — two VMs on a bridge, no radio. The first test
+          # that decodes what the sink delivers (with ffmpeg) instead of counting it.
+          mice-gnd-vm = import ./nix/mice-gnd-test.nix { inherit pkgs self; };
+
           # FCast end to end between two hosts (#241), driven by the *real*
           # transmitters: the reference terminal sender (the fcast-sender-sdk stack
           # Grayjay embeds, Nix-pinned at the commit the wire fixtures were captured
