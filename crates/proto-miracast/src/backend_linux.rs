@@ -606,6 +606,13 @@ impl castaway_core::MiracastBackend for LinuxMiracastBackend {
                     // Push-button is the only method a sink with no keypad can offer, and
                     // it is what both platforms use. Authorising immediately is the
                     // "walk up and cast" behaviour this panel wants.
+                    //
+                    // For `GoNegRequest` this does not work, and `miracast-goneg-vm`
+                    // pins exactly how (#411): the supplicant has already told the peer
+                    // "not ready", the peer waits for us to negotiate, and arming the
+                    // registrar does not do that — the PBC lapses unused and the peer
+                    // gives up after 120 s, while this line logs as if it had joined.
+                    // What to do instead is a D35 question, not a one-line fix.
                     info!(%peer, "authorising push-button enrolment");
                     // On the group socket when there is one: WPS for a GO runs on the
                     // group interface's registrar, and the parent would `OK` a PBC that

@@ -589,6 +589,18 @@ Four decisions inside it, each of which had a plausible alternative:
   against one of the two senders we actually have. Bringing the group up unilaterally
   deletes the negotiation state machine rather than tuning it.
 
+  The bet inside that choice is that a source which *prefers* to negotiate will join a
+  group it finds already running. Measured on hwsim (#411, `checks.miracast-goneg-vm`),
+  a source that negotiates anyway is not served: wpa_supplicant, already GO, answers
+  the GO Negotiation Request with status 1 ("information currently unavailable"),
+  which tells the source to wait for the sink to negotiate. Nothing ever does — the
+  `GoNegRequest` arm arms a WPS registrar the source never uses — so the source waits
+  out its own 120 s and fails, with no second group on either side. The sink logs the
+  same line it logs for a good join. So D35 holds for Windows only if Windows, given a
+  status 1 by a device advertising the group-owner bit, falls back to joining; that is
+  a hardware question this bench cannot answer, and if the answer is no, the sink
+  needs a path that negotiates (or invites) when asked.
+
 - **`wfd_content_protection: none`.** HDCP 2.x is the one crypto module in this project we
   are choosing not to build. Both open-source sinks answer `none`, Windows' *own* sink
   answers `none`, and both platforms proceed with an unencrypted stream. What it costs is

@@ -318,6 +318,16 @@ Listen (dwell 100–300 TU ≈ 102–307 ms by hostap default). Android re-runs 
 > Wi-Fi Direct 'Autonomous mode,' which skips the GO negotiation phase… And Surface Hub is always
 > the group owner."* Android handles it (`action = dev.isGroupOwner() ? JOIN_GROUP : FORM_GROUP`)
 > and Windows is documented as client-capable.
+>
+> **What an autonomous GO says to a source that negotiates anyway** (measured, #411,
+> `checks.miracast-goneg-vm`, wpa_supplicant 2.12 both ends): a GO Negotiation Request at
+> intent 14 is answered at once with **status 1** (`P2P_SC_FAIL_INFO_CURRENTLY_UNAVAILABLE`,
+> `p2p_go_neg.c` — the answer to any peer no local `p2p_connect` authorised), and the event
+> `P2P-GO-NEG-REQUEST <peer> dev_passwd_id=4 go_intent=14` is all the sink sees. The source
+> then waits in listen state for the *sink* to negotiate; a sink that never does leaves it
+> failing after 120 s with `P2P-GO-NEG-FAILURE status=-1`. Being client-capable is
+> therefore not enough: the plan works for Windows only if Windows reacts to a status 1
+> from a device advertising the group-owner bit by joining. Unmeasured on real Windows.
 
 **Group SSID** is `"DIRECT-"` + 2 random chars + a postfix, usually the device name → e.g.
 `DIRECT-Ab-HackerspacePanel`. Cipher is CCMP/WPA2-PSK.

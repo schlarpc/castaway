@@ -168,8 +168,10 @@ impl fmt::Display for MacAddr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WpaEvent {
-    /// A peer is asking to negotiate a group. We are already the GO, so this is the
-    /// signal to authorize rather than to negotiate.
+    /// A peer is asking to negotiate a group. By the time this arrives wpa_supplicant has
+    /// already answered the request itself — while it is an autonomous GO, with status 1
+    /// ("information currently unavailable"), which tells the peer to wait for *us* to
+    /// start a negotiation. `miracast-goneg-vm` (#411) measures what follows.
     GoNegRequest {
         /// The peer's device address.
         peer: MacAddr,
