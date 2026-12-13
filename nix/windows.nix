@@ -491,6 +491,87 @@ let
     echo "checked $(wc -l < imports.txt) imported DLLs" > "$out"
   '';
 
+  # The browser tree has to be castLabs' bytes exactly: EVS VMP-signs those files, and it
+  # refuses a tree it does not recognise (`ValidityError: Binary signature denied`). That
+  # was asserted in `stageBrowser` and docs/cross-build.md and checked nowhere, and it was
+  # false in every release until `dontStrip` (#348) — fixup had stripped every PE in it.
+  # Any later `postInstall` step, stdenv change, or someone unsetting `dontStrip` to
+  # shrink the artifact would re-break it silently, and the failure would surface only at
+  # release signing, a cross-build and a network round trip from its cause (#365).
+  #
+  # The reference is the zip itself, unpacked here, not the `electron` derivation that
+  # `stageBrowser` copies from — a fault in that unpack would otherwise be invisible.
+  #
+  # Every file the zip carries must be present and identical; files the zip does not
+  # carry are allowed, so something legitimately joining `browser/` later is not a
+  # failure. `electron.exe.sig` — castLabs' development VMP signature — is one of the
+  # compared files: EVS replaces it at signing, but outside any derivation.
+  #
+  # The comparison runs twice more against a doctored tree — one ECS file with a byte
+  # flipped, one deleted — and each must fail naming that file. Those trees are symlink
+  # farms over the unpacked zip with one file swapped, so the self-test costs one small
+  # file copy rather than another few hundred MB, and it is what stops a comparison that
+  # silently compares nothing (a bad glob, a wrong root) from passing forever.
+  mkEcsIdentityCheck = pkg: pkgs.runCommand "${pkg.pname}-ecs-identity"
+    {
+      nativeBuildInputs = [ pkgs.unzip ];
+      meta.description = "${pkg.pname}'s bin/browser carries castLabs' ECS files byte-for-byte";
+    } ''
+    mkdir ecs && (cd ecs && unzip -q ${electronSrc})
+    (cd ecs && find . -type f -printf '%P\n' | LC_ALL=C sort) > ecs-files.txt
+    if [ -n "$(cd ecs && find . ! -type f ! -type d)" ]; then
+      echo "the ECS zip carries something other than files and directories;" >&2
+      echo "decide how to compare it before trusting this check" >&2
+      exit 1
+    fi
+
+    # Stops at the first difference and names it.
+    compare() {
+      local tree="$1" rel
+      while IFS= read -r rel; do
+        if [ ! -f "$tree/$rel" ]; then
+          echo "bin/browser/$rel: in the ECS zip, missing from the artifact" >&2
+          return 1
+        fi
+        if ! cmp -s "ecs/$rel" "$tree/$rel"; then
+          echo "bin/browser/$rel: differs from the ECS zip" \
+            "($(stat -Lc %s "ecs/$rel") bytes in the zip, $(stat -Lc %s "$tree/$rel") staged;" \
+            "$(cmp "ecs/$rel" "$tree/$rel" 2>&1 | sed -E \
+                 -e 's/.* differ: (byte|char) ([0-9]+).*/first difference at byte \2/' \
+                 -e 's/^cmp: EOF on .* after byte ([0-9]+).*/one ends after byte \1/'))" >&2
+          return 1
+        fi
+      done < ecs-files.txt
+    }
+
+    # Self-test: a known-bad tree must fail, and must name the file that made it fail.
+    expectFailure() {
+      local what="$1" file="$2"
+      if compare doctored 2> self-test.txt; then
+        echo "self-test: a tree with $what $file passed; this check proves nothing" >&2
+        exit 1
+      fi
+      grep -qF "bin/browser/$file:" self-test.txt || {
+        echo "self-test: $what $file failed without naming it:" >&2
+        cat self-test.txt >&2; exit 1; }
+    }
+    victim=$(grep -m1 '\.dll$' ecs-files.txt) || {
+      echo "the ECS zip carries no DLL to doctor; did it unpack?" >&2; exit 1; }
+    cp -rs "$PWD/ecs" doctored
+    rm "doctored/$victim" && cp "ecs/$victim" "doctored/$victim" && chmod u+w "doctored/$victim"
+    # Offset 2, where #365's measurement saw stripping first show; flipped, not set, so
+    # the byte is different whatever it was.
+    byte=$(od -An -tu1 -j2 -N1 "doctored/$victim")
+    printf "\\$(printf %o $(( byte ^ 1 )))" \
+      | dd of="doctored/$victim" bs=1 seek=2 conv=notrunc status=none
+    expectFailure "a byte changed in" "$victim"
+    rm "doctored/$victim"
+    expectFailure "no" "$victim"
+
+    compare ${pkg}/bin/browser
+    echo "$(wc -l < ecs-files.txt) ECS files staged byte-for-byte" > "$out"
+  '';
+
   # Ground rule 6 again, for the other thing that only fails on the panel: an artifact
   # whose Authenticode signature was never actually applied looks exactly like one that
   # was, from here. This signs the *real* cross-built .exe with a throwaway certificate
@@ -590,12 +671,14 @@ rec {
   # staged into the receiver's tree: `nix run .#windows-bt-probe` pushes exactly this.
   inherit probe;
 
-  # One artifact, two checks: what the loader will look for, and what Windows will make
-  # of the signature. Both are static answers to questions that otherwise only get asked
-  # on the panel.
+  # One artifact, three checks: what the loader will look for, what Windows will make of
+  # the signature, and whether EVS will recognise the browser tree it is asked to sign.
+  # All three are static answers to questions that otherwise only get asked on the panel
+  # or at release time.
   checks = {
     castaway-windows-electron-dll-closure = mkBundleCheck castaway-electron;
     castaway-windows-electron-authenticode = mkAuthenticodeCheck castaway-electron;
+    castaway-windows-electron-ecs-identity = mkEcsIdentityCheck castaway-electron;
     # The probe reaches `winusb.dll` and `cfgmgr32.dll` through `nusb` without any of the
     # receiver's other machinery, so it is the one artifact whose import list is *only*
     # the USB transport's — which makes this the check that would catch a regression there
