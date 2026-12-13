@@ -334,7 +334,15 @@ def check(ref_path: str, rec_path: str, floor: float, needed: float) -> None:
     # In order, because audio arrives in order. A slow link delays audio and a lossy one
     # drops it; neither reorders it, so matches that jump backwards through the reference
     # are coincidences rather than content.
-    out_of_order = [i for i in range(1, len(found_at)) if found_at[i] < found_at[i - 1]]
+    #
+    # A backward step shorter than a window is not a reordering, though: it is a window
+    # that straddles a splice and was located a few samples off. That passes the floor on
+    # its clean side and lands just past where its clean neighbour does. A chance match
+    # lands anywhere in six seconds of reference, so a one-window margin leaves the check
+    # what it was written for (#466).
+    out_of_order = [
+        i for i in range(1, len(found_at)) if found_at[i] <= found_at[i - 1] - WINDOW
+    ]
     if out_of_order:
         raise SystemExit(
             f"{len(out_of_order)} of {len(found_at)} windows come from earlier in the "
