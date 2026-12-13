@@ -7,7 +7,82 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use castaway_core::{ControlTxn, CoreError, FrameSource, NowPlaying, Pipeline, SourceDescription};
-use tracing::info;
+use tracing::{info, warn};
+
+/// Set to a path to have the null pipeline append every mirrored video access unit to
+/// it, as it arrives — the Annex B elementary stream a sink delivered, which any H.264
+/// decoder will take as-is. The counterpart of `CASTAWAY_DUMP_AUDIO`.
+pub const DUMP_VIDEO_ENV: &str = "CASTAWAY_DUMP_VIDEO";
+
+/// What an encoded source carried, said once when it ends.
+///
+/// The keyframe numbers are the reason this is more than a counter. `keyframe` is the
+/// flag the real pipeline uses to decide where decoding can start, and it is set by the
+/// sink's own parse of the coded video; a sink that never set it would be logged here as
+/// `keyframes=0` against a source that certainly sent some (#412).
+#[derive(Debug, Default)]
+struct EncodedTally {
+    frames: u64,
+    keyframes: u64,
+    /// The first frame's flag. `None` until there is a first frame.
+    first_keyframe: Option<bool>,
+}
+
+impl EncodedTally {
+    fn count(&mut self, frame: &castaway_core::EncodedFrame) {
+        self.frames += 1;
+        self.keyframes += u64::from(frame.keyframe);
+        self.first_keyframe.get_or_insert(frame.keyframe);
+    }
+
+    fn report(&self, label: &str) {
+        info!(
+            frames = self.frames,
+            keyframes = self.keyframes,
+            first_keyframe = ?self.first_keyframe,
+            "null pipeline: encoded {label} source ended"
+        );
+    }
+}
+
+/// Drain `rx` on the calling thread, appending each frame's bytes to `path`.
+///
+/// A failed write is logged once and the drain carries on without the copy: the dump is
+/// an instrument, and a full disk must not become a stalled mirror.
+fn dump_encoded(
+    mut rx: tokio::sync::mpsc::Receiver<castaway_core::EncodedFrame>,
+    path: &std::path::Path,
+) {
+    use std::io::Write as _;
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(f) => Some(std::io::BufWriter::new(f)),
+        Err(e) => {
+            warn!(error = %e, path = %path.display(), "null pipeline: cannot open the video dump");
+            None
+        }
+    };
+    info!(path = %path.display(), "null pipeline: dumping mirrored video");
+    let mut tally = EncodedTally::default();
+    while let Some(frame) = rx.blocking_recv() {
+        tally.count(&frame);
+        if let Some(f) = &mut file {
+            if let Err(e) = f.write_all(&frame.data) {
+                warn!(error = %e, "null pipeline: video dump write failed; no longer dumping");
+                file = None;
+            }
+        }
+    }
+    if let Some(mut f) = file {
+        if let Err(e) = f.flush() {
+            warn!(error = %e, "null pipeline: video dump flush failed");
+        }
+    }
+    tally.report("video");
+}
 
 /// A pipeline that logs every operation and drains mirror frame sources (dropping
 /// frames) so senders don't stall on a full channel.
@@ -68,17 +143,43 @@ impl NullPipeline {
         }
     }
 
+    /// Drain a mirror's video, keeping a copy of every access unit if
+    /// [`DUMP_VIDEO_ENV`] names a file.
+    ///
+    /// The copy is what lets a test hand the pictures to a decoder that is not ours
+    /// (#412). A frame counter cannot tell a mirror from a stream of well-framed garbage,
+    /// and this pipeline decodes nothing, so without it nothing at any tier said that what
+    /// a Miracast sink hands the pipeline is video.
+    fn drain_video(source: FrameSource) {
+        let dump = std::env::var_os(DUMP_VIDEO_ENV).map(std::path::PathBuf::from);
+        match (source, dump) {
+            (FrameSource::Encoded(rx), Some(path)) => {
+                // A thread rather than a task: every frame is a file write, and file
+                // writes do not belong on the runtime (ground rule 4).
+                let spawned = std::thread::Builder::new()
+                    .name("null-video-dump".to_owned())
+                    .spawn(move || dump_encoded(rx, &path));
+                if let Err(e) = spawned {
+                    // The receiver went with the closure, so the session sees a closed
+                    // pipeline — which is what it is.
+                    warn!(error = %e, "null pipeline: could not start the video dump");
+                }
+            }
+            (source, _) => Self::drain(source, "video"),
+        }
+    }
+
     /// Spawn a task that drains a frame source, counting frames it drops.
     fn drain(source: FrameSource, label: &'static str) {
         match source {
             FrameSource::Url(uri) => info!(%uri, "null pipeline: mirror-by-url ({label})"),
             FrameSource::Encoded(mut rx) => {
                 tokio::spawn(async move {
-                    let mut n: u64 = 0;
-                    while rx.recv().await.is_some() {
-                        n += 1;
+                    let mut tally = EncodedTally::default();
+                    while let Some(frame) = rx.recv().await {
+                        tally.count(&frame);
                     }
-                    info!(frames = n, "null pipeline: encoded {label} source ended");
+                    tally.report(label);
                 });
             }
             FrameSource::Decoded(mut rx) => {
@@ -157,7 +258,7 @@ impl Pipeline for NullPipeline {
         if let Some(audio) = audio {
             Self::drain(audio.source, "audio");
         }
-        Self::drain(video, "video");
+        Self::drain_video(video);
         Ok(())
     }
 
@@ -402,5 +503,52 @@ mod tests {
         drop(tx);
         // Give the drain task a moment; the test passing (no hang) is the assertion.
         tokio::task::yield_now().await;
+    }
+
+    #[test]
+    fn the_video_dump_is_the_access_units_back_to_back() {
+        // The file is handed to an independent decoder (#412), which only works if it is
+        // exactly the elementary stream: every frame, in order, nothing between them.
+        let dir = std::env::temp_dir().join(format!("castaway-null-dump-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("video.h264");
+        let _ = std::fs::remove_file(&path);
+        let (tx, rx) = mpsc::channel(4);
+        let frame = |keyframe: bool, data: &'static [u8]| EncodedFrame {
+            video_codec: Some(castaway_core::VideoCodec::H264),
+            audio_codec: None,
+            pts: Duration::ZERO,
+            keyframe,
+            data: bytes::Bytes::from_static(data),
+        };
+        tx.try_send(frame(true, b"\x00\x00\x00\x01\x65idr"))
+            .unwrap();
+        tx.try_send(frame(false, b"\x00\x00\x00\x01\x41p")).unwrap();
+        drop(tx);
+        dump_encoded(rx, &path);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"\x00\x00\x00\x01\x65idr\x00\x00\x00\x01\x41p"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_tally_remembers_the_first_frames_flag() {
+        let mut tally = EncodedTally::default();
+        assert_eq!(tally.first_keyframe, None);
+        for keyframe in [false, true, false, true] {
+            tally.count(&EncodedFrame {
+                video_codec: Some(castaway_core::VideoCodec::H264),
+                audio_codec: None,
+                pts: Duration::ZERO,
+                keyframe,
+                data: bytes::Bytes::new(),
+            });
+        }
+        assert_eq!(
+            (tally.frames, tally.keyframes, tally.first_keyframe),
+            (4, 2, Some(false))
+        );
     }
 }
