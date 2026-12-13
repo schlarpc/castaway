@@ -453,6 +453,24 @@
           CASTAWAY_AIRPORT_KEY_FILE = "${airportKeyFor system}/airport.pem";
         };
 
+      # Every configuration this flake builds with `--no-default-features`, by name. The
+      # builds below take their `cargoExtraArgs` from here, and `checks.feature-configs`
+      # type-checks each one with `--all-targets` (#377) — one list, so a configuration
+      # cannot change its features without the fast check changing with it. A new
+      # non-default build belongs here, not in a string literal at its use site.
+      featureConfigs = {
+        # `packages.castaway-portable`, which every VM check boots, and `android-cast`.
+        portable = "--package castaway --no-default-features";
+        # `checks.bluetooth-vm`'s receiver.
+        bluetooth = "--package castaway --no-default-features --features bluetooth-socket,audio";
+        # `checks.android-bt`'s receiver.
+        audio = "--package castaway --no-default-features --features audio";
+        # `packages.gs-probe`, MIT-clean without the streaming core (D37).
+        gamestream-probe = "--package proto-gamestream --no-default-features";
+        # `checks.mixer-vm`'s test binary.
+        mixer = "--package pipeline --no-default-features --features audio,audio-pipewire";
+      };
+
       # Build only dependencies (for caching)
       # The one dependency tree, built at the default feature set — which is now everything
       # (D55), so there is a single tree rather than the five near-identical ones the
@@ -650,7 +668,7 @@
           # `--no-default-features` explicitly, because the default is now everything.
           castaway-portable = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
-            cargoExtraArgs = "--package castaway --no-default-features";
+            cargoExtraArgs = featureConfigs.portable;
             CASTAWAY_GIT_REV = gitRev;
             CASTAWAY_BUILD = buildNumber;
             # Only run tests during the check phase, not during build
@@ -723,7 +741,7 @@
             # so it does not want the streaming core — and keeping it out is also what
             # keeps `nix run .#gs-probe` MIT-clean, which is the half of D37's licence
             # separation still worth having now the app itself links it.
-            cargoExtraArgs = "-p proto-gamestream --example gs-probe --no-default-features";
+            cargoExtraArgs = "${featureConfigs.gamestream-probe} --example gs-probe";
             doCheck = false;
             # The example is not installed by crane's default install phase.
             postInstall = ''
@@ -1001,6 +1019,78 @@
             cargoClippyExtraArgs = "--all-targets -- --deny warnings";
           });
 
+          # Every non-default feature configuration this flake builds, type-checked (#377).
+          #
+          # D55 made the default set everything, so `build`, `clippy` and `test` all
+          # compile one configuration — and nothing compiled the others until something
+          # slow needed them. 4ab26fe put an ungated `impl PanelAudio for
+          # pipeline::mixer::AudioMixer` in the app; `pipeline::mixer` is behind `audio`,
+          # so every default-set check stayed green while the seven VM checks that boot
+          # `castaway-portable` each failed ten minutes in, for eight days, with the
+          # error buried in a nix build log. This names that line in the last lines of
+          # its own log, in under three minutes on a loaded box (the first configuration
+          # pays for checking the workspace; the rest are seconds each).
+          #
+          # One derivation for all of them, not one each: they share the dependency tree
+          # below, and a single CI job costs one runner's cache restore instead of five.
+          # Every configuration runs even after one fails, so a red check lists all the
+          # broken ones at once. The list is `featureConfigs`, which is where the builds
+          # that use these configurations take their arguments from.
+          #
+          # `--all-targets` because the tests and examples of a configuration are part of
+          # it: a test that cannot compile without a feature is a test nothing runs in
+          # that configuration, which is the same rot D55 was about. Two examples did not
+          # compile here when this was written — `castaway`'s `decode_capture` and
+          # `pipeline`'s `qr_preview` — and both were missing `required-features`, which
+          # is how every other feature-dependent example in the tree already says so.
+          # They are declared now; cargo skips a target whose features are off, so the
+          # one way to break this is to write a target that needs a feature and not say
+          # which.
+          #
+          # Warnings are not denied. `clippy` holds the default set to `-D warnings`;
+          # here a helper only a feature calls is dead code, and the cost of gating every
+          # one is not what this check is for. It is for the build that stops compiling.
+          #
+          # The Windows cross configuration is not here: it is a different target with its
+          # own toolchain and dependency tree, and the `castaway-windows-electron-*` checks
+          # already compile it — slowly, which is a residual of its own rather than a
+          # reason to put an MSVC sysroot in a check that is meant to be cheap.
+          #
+          # `cargoArtifacts` is the default-set tree. Cargo recompiles only the
+          # dependencies whose unified features differ, so the cost is the workspace's
+          # own crates plus the handful of dependencies the features move.
+          feature-configs = craneLib.mkCargoDerivation (fullArgs // {
+            inherit cargoArtifacts;
+            pname = "castaway-feature-configs";
+            # A check is a verdict, not a tree anything builds on; packing the target
+            # dir would cost more than the check.
+            doInstallCargoArtifacts = false;
+            buildPhaseCargoCommand = ''
+              failed=()
+              check() {
+                local name="$1"; shift
+                echo "=== feature-configs: $name: cargo check $*"
+                cargoWithProfile check --locked --all-targets "$@" || failed+=("$name $*")
+              }
+              ${pkgs.lib.concatLines
+                (pkgs.lib.mapAttrsToList (name: args: "check ${name} ${args}") featureConfigs)}
+              # The errors again, one line each, as the last thing in the log: nix shows
+              # a failed build's final lines, and the full diagnostics above end in
+              # whatever warnings followed them. Re-running only re-checks the crates
+              # that failed, so this costs seconds.
+              if [ ''${#failed[@]} -gt 0 ]; then
+                for f in "''${failed[@]}"; do
+                  read -r name args <<<"$f"
+                  echo "feature-configs: $name did not compile ($args):"
+                  # shellcheck disable=SC2086
+                  cargoWithProfile check --locked --all-targets $args \
+                    --message-format short 2>&1 | grep ': error' || true
+                done
+                exit 1
+              fi
+            '';
+          });
+
           # Check formatting
           fmt = craneLib.cargoFmt {
             src = commonArgs.src;
@@ -1177,8 +1267,7 @@
               # disconnecting immediately, having been told this device has no endpoints.
               # That is `fullArgs` rather than `commonArgs`, for the ffmpeg the decoders
               # link against.
-              cargoExtraArgs =
-                "--package castaway --no-default-features --features bluetooth-socket,audio";
+              cargoExtraArgs = featureConfigs.bluetooth;
               doCheck = false;
             });
             # The ERTM differential (#210). Not the receiver: it claims the same
@@ -1222,7 +1311,7 @@
               # dropping media packets when the build sandbox has no sound server —
               # measured as 960 aptX HD sync errors and a silent recording. The null
               # sink accepts instantly and the recording taps the mix upstream of it.
-              cargoExtraArgs = "--package castaway --no-default-features --features audio";
+              cargoExtraArgs = featureConfigs.audio;
               doCheck = false;
             });
             inherit androidComposition;
@@ -1253,7 +1342,7 @@
               # counts what arrived, and the null pipeline receives RTP exactly as the
               # real one does. Pulling in `render` would put wgpu and a compositor in a
               # headless sandbox to decode frames nobody looks at.
-              cargoExtraArgs = "--package castaway --no-default-features";
+              cargoExtraArgs = featureConfigs.portable;
               doCheck = false;
             });
           };
@@ -1273,9 +1362,7 @@
               # `--no-default-features` and the two features the file's own `cfg` names.
               # D55's default would pull wgpu, Electron and a browser into a headless VM
               # to run two audio tests.
-              cargoExtraArgs =
-                "-p pipeline --test mixer_real_device "
-                + "--no-default-features --features audio,audio-pipewire";
+              cargoExtraArgs = "${featureConfigs.mixer} --test mixer_real_device";
               doCheck = false;
               postInstall = ''
                 install -Dm755 \
