@@ -357,8 +357,10 @@ impl RtpProfile {
 /// The RTCP port is deliberately not a field. It is nominally `port1`, and the profile as
 /// every implementation enforces it requires that number to be **zero** — AOSP rejects the
 /// whole message with "Sink chose its wfd_client_rtp_ports poorly" otherwise, dropping the
-/// session. Leaving it out of the type is what makes that unrepresentable rather than a
-/// comment somebody removes.
+/// session. Leaving it out of the type is what makes a non-zero one unrepresentable in
+/// what *we* send, rather than a comment somebody removes.
+///
+/// What a *source* sends back is another matter, and [`Self::parse`] reads it leniently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientRtpPorts {
     /// The transport profile.
@@ -430,18 +432,18 @@ impl ClientRtpPorts {
                 key: KEY,
                 detail: "port0 is not a port number",
             })?;
-        let port1 = fields[2]
+        // `port1` must still be a number, but a non-zero one is accepted and dropped. The
+        // zero rule binds what a sink *emits* (AOSP refuses a sink that breaks it); this
+        // parser reads the source's M4 echo, and gnome-network-displays rewrites our `0`
+        // to `port0 + 1` before echoing it (`wfd-params.c`, "Auto-correcting to
+        // primary_rtp_port + 1"). Refusing that ended every GND session at M4 (#412).
+        // The value has nowhere to go: this sink sends no RTCP.
+        fields[2]
             .parse::<u16>()
             .map_err(|_| ParamError::OutOfRange {
                 key: KEY,
                 detail: "port1 is not a port number",
             })?;
-        if port1 != 0 {
-            return Err(ParamError::OutOfRange {
-                key: KEY,
-                detail: "port1 must be 0 — the WFD profile has no RTCP port here",
-            });
-        }
         Self::new(profile, port0)
     }
 }
@@ -1076,11 +1078,19 @@ mod tests {
     }
 
     #[test]
-    fn a_non_zero_rtcp_port_is_rejected_the_way_android_rejects_it() {
-        // AOSP drops the whole session with "Sink chose its wfd_client_rtp_ports poorly".
-        let err = ClientRtpPorts::parse("RTP/AVP/UDP;unicast 1028 1029 mode=play").unwrap_err();
-        assert!(matches!(err, ParamError::OutOfRange { .. }));
-        assert!(ClientRtpPorts::parse("RTP/AVP/UDP;unicast 1028 0 mode=play").is_ok());
+    fn a_sources_rtcp_port_is_accepted_and_never_sent_back() {
+        // gnome-network-displays echoes our `0` back as `port0 + 1` in M4 (#412). Taking
+        // the RTP port and dropping the rest is what keeps that session alive; what we
+        // emit still has the `0` AOSP insists on ("Sink chose its wfd_client_rtp_ports
+        // poorly"), because the type has nowhere to keep anything else.
+        let parsed = ClientRtpPorts::parse("RTP/AVP/UDP;unicast 1028 1029 mode=play").unwrap();
+        assert_eq!(parsed.port(), 1028);
+        assert_eq!(parsed.to_string(), "RTP/AVP/UDP;unicast 1028 0 mode=play");
+        // Still a number, though: a malformed field is malformed.
+        assert!(matches!(
+            ClientRtpPorts::parse("RTP/AVP/UDP;unicast 1028 rtcp mode=play"),
+            Err(ParamError::OutOfRange { .. })
+        ));
     }
 
     #[test]

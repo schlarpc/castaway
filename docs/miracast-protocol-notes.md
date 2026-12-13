@@ -1317,6 +1317,9 @@ requires it to be `0`. gnome-network-displays (acting as a *source*) has explici
 logic — if `secondary_rtp_port == 0` it warns and auto-corrects to `primary + 1`
 (`src/wfd/wfd-params.c:229-240`), i.e. it treats the spec-mandated `0` as a bug in the sink. That
 divergence is worth knowing about but **a sink must emit `0`** or Android drops the session.
+The rule is one-directional: GND *echoes* its corrected `primary + 1` back to the sink in M4, so a
+sink that applied the zero rule to what it parses refuses every GND session at M4. Ours did
+until #412, where GND was first pointed at it.
 
 Working sink values: `RTP/AVP/UDP;unicast 1028 0 mode=play` (lazycast), and MiracleCast builds the
 same string from its chosen port. Windows-observed: `RTP/AVP/UDP;unicast 19000 0 mode=play`.
