@@ -1545,12 +1545,13 @@ async fn serve(
         }
     }
     if config.enable.miracast {
-        // Miracast has no IP discovery to register: it advertises itself in an 802.11
-        // beacon, which neither the mDNS nor the SSDP responder can carry (architecture
-        // §1e). A radio that cannot be a group owner is logged and skipped rather than
-        // fatal, for the same reason as Bluetooth below — a receiver that can still do
-        // AirPlay should not refuse to start because of a Wi-Fi driver.
-        match spawn_miracast(&config, event_tx.clone(), shutdown.clone()) {
+        // Wi-Fi Direct advertises itself in an 802.11 beacon, which neither responder can
+        // carry (architecture §1e) — but MICE's `_display._tcp` record is ordinary mDNS
+        // and goes through ours, so the responder is passed in. A radio that cannot be a
+        // group owner is logged and skipped rather than fatal, for the same reason as
+        // Bluetooth below — a receiver that can still do AirPlay should not refuse to
+        // start because of a Wi-Fi driver.
+        match spawn_miracast(&config, &mut mdns, event_tx.clone(), shutdown.clone()) {
             Ok(handle) => adapter_handles.push(handle),
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "Miracast unavailable; continuing without it");
@@ -1932,6 +1933,9 @@ fn advertise_adapter(adapter: &dyn SourceAdapter, mdns: &mut MdnsResponder) {
                     warn!(error = %e, protocol = %adapter.kind(), "failed to advertise");
                 }
             }
+            // The beacon is the backend's to transmit (wpa_supplicant carries it), not a
+            // responder's; nothing for the app to register.
+            Advertisement::WifiDirect { .. } => {}
             other => warn!(
                 ?other,
                 protocol = %adapter.kind(),
@@ -1943,8 +1947,9 @@ fn advertise_adapter(adapter: &dyn SourceAdapter, mdns: &mut MdnsResponder) {
 
 /// Bring up the Wi-Fi Direct group and run the Miracast sink until `shutdown`.
 ///
-/// Nothing is registered with the shared responders: the advertisement is an 802.11
-/// beacon that wpa_supplicant transmits, not a service record. The failure this returns
+/// The P2P advertisement is an 802.11 beacon that wpa_supplicant transmits; the one
+/// record registered with the shared responder is MICE's `_display._tcp`, when
+/// infrastructure is on. The failure this returns
 /// early on is a capability set that cannot be built, which is a configuration error
 /// rather than a radio one — the radio's own failures surface inside the backend, where
 /// they can name the driver.
@@ -2035,6 +2040,7 @@ fn spawn_gamestream(
 
 fn spawn_miracast(
     config: &Config,
+    mdns: &mut MdnsResponder,
     event_tx: mpsc::Sender<SourceMessage>,
     shutdown: Shutdown,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
@@ -2047,7 +2053,7 @@ fn spawn_miracast(
     // to start over a backend nobody has written yet.
     #[cfg(not(unix))]
     {
-        let _ = (config, event_tx, shutdown);
+        let _ = (config, mdns, event_tx, shutdown);
         anyhow::bail!(
             "Miracast has no backend on this platform: only the Linux Wi-Fi Direct group \
              owner is implemented (see docs/miracast-protocol-notes.md §7 and D35)"
@@ -2099,6 +2105,10 @@ fn spawn_miracast(
                 caps: mice_caps,
             });
         }
+        // MICE's record (#412). It was declared in `advertisements()` from the start and
+        // never registered: nothing passed it to the responder, so no source browsing
+        // `_display._tcp` could find this panel, and every test dialled 7250 directly.
+        advertise_adapter(&adapter, mdns);
         let adapter = Arc::new(adapter);
         info!(
             interface = %config.miracast.interface,
