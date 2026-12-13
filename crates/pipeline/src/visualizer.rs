@@ -607,21 +607,87 @@ mod tests {
         assert!((0.0..=1.0).contains(&huge), "overshot to {huge}");
     }
 
-    #[test]
-    fn the_analysis_is_not_done_on_the_mixer_thread() {
-        // Ground rule 4, as an assertion rather than a comment: the tap is fed by the
-        // thread that paces every decoder on the box, so what it does per call has to stay
-        // a copy. If the Goertzel bank ever moves into `mixed`, this stops holding.
+    /// What tapping two seconds of audio may cost: a tenth of the audio's own duration.
+    const TAP_BUDGET: Duration = Duration::from_millis(200);
+
+    /// How long this thread has spent running on a CPU, by the scheduler's own account.
+    ///
+    /// The first field of `/proc/thread-self/schedstat`, in nanoseconds. Read from the
+    /// kernel rather than inferred from the wall clock because the wall clock is exactly
+    /// what a loaded box corrupts: a thread frozen by a CPU quota or queued behind three
+    /// workspace suites accrues wall time and no CPU time, and the difference is the
+    /// descheduling. `None` where the kernel does not say — then nothing is excused.
+    fn on_cpu() -> Option<Duration> {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        let ns = stat.split_whitespace().next()?.parse().ok()?;
+        Some(Duration::from_nanos(ns))
+    }
+
+    /// One attempt at timing the tap: `Ok` if it came in under [`TAP_BUDGET`], `Err` with
+    /// the premise's report if it did not and descheduling accounts for the overrun.
+    ///
+    /// The excuse covers only what the scheduler can account for, as
+    /// `output_stream.rs`'s `silence_could_explain` does: the overrun is forgiven when the
+    /// time this thread spent *off* a CPU is at least the overrun, i.e. when the work
+    /// itself fit the budget. A tap that genuinely does analysis spends that time *on* a
+    /// CPU, where no amount of load can hide it, and panics as the defect it is.
+    fn tap_once() -> Result<(), String> {
         let analyzer = Analyzer::new();
         let block = tone(1_000.0, 0.01);
+        let cpu_before = on_cpu();
         let started = Instant::now();
         for _ in 0..200 {
             analyzer.mixed(started, &block);
         }
         let taken = started.elapsed();
-        assert!(
-            taken < Duration::from_millis(200),
-            "two seconds of audio took {taken:?} to tap; that is analysis, not a copy"
+        let ran = on_cpu()
+            .zip(cpu_before)
+            .map(|(after, before)| after.saturating_sub(before));
+        if taken < TAP_BUDGET {
+            return Ok(());
+        }
+        let overrun = taken - TAP_BUDGET;
+        match ran {
+            Some(ran) if taken.saturating_sub(ran) >= overrun => Err(format!(
+                "took {taken:?} on the wall but only {ran:?} on a CPU; the thread was \
+                 descheduled for {:?}, which covers the {overrun:?} overrun",
+                taken.saturating_sub(ran)
+            )),
+            _ => panic!(
+                "two seconds of audio took {taken:?} to tap ({} of it on a CPU); \
+                 that is analysis, not a copy",
+                ran.map_or_else(|| "an unknown share".to_owned(), |ran| format!("{ran:?}"))
+            ),
+        }
+    }
+
+    #[test]
+    fn the_analysis_is_not_done_on_the_mixer_thread() {
+        // Ground rule 4, as an assertion rather than a comment: the tap is fed by the
+        // thread that paces every decoder on the box, so what it does per call has to stay
+        // a copy. If the Goertzel bank ever moves into `mixed`, this stops holding.
+        //
+        // The budget is wall time, and a few milliseconds of copying cannot be told from a
+        // loaded box's descheduling by the wall clock alone (#315: one red under three
+        // concurrent workspace suites; a 5% CPU quota reproduces it as "took 497ms").
+        // So each attempt checks its premise against the scheduler, and — as in
+        // `output_stream.rs`'s `measured` — three refusals in a row still red the run,
+        // because a box that can never measure this has checked nothing.
+        const ATTEMPTS: usize = 3;
+        let mut refused = Vec::new();
+        for n in 1..=ATTEMPTS {
+            match tap_once() {
+                Ok(()) => return,
+                Err(why) => {
+                    eprintln!("tap cost: attempt {n} of {ATTEMPTS} could not measure: {why}");
+                    refused.push(format!("attempt {n}: {why}"));
+                }
+            }
+        }
+        panic!(
+            "tap cost: all {ATTEMPTS} attempts landed inside the premise, so this box cannot \
+             measure it; not a defect in the tap, but nothing here was checked either. {}",
+            refused.join(" || ")
         );
     }
 
