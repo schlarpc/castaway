@@ -442,9 +442,12 @@ pkgs.testers.runNixOSTest {
         )
         print(projecting)
         # The RTSP port GND's SOURCE_READY template carries (0x1C44), and its friendly
-        # name, which is the host name with a byte-order mark in front.
+        # name: the host name, which GND sends with a byte-order mark in front.
         assert ":7236" in projecting, projecting
         assert "gnd" in projecting, projecting
+        # GND prefixes its name with a UTF-16 byte-order mark; it is not part of the name,
+        # and the panel used to show it.
+        assert "feff" not in projecting.lower(), projecting
 
     with subtest("M1 to M7 against GStreamer's RTSP server, and a mirror starts"):
         panel.wait_until_succeeds(

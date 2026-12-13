@@ -512,7 +512,12 @@ fn decode_utf16le(value: &Bytes) -> Result<String, MiceError> {
         // parser is here.
         .filter(|unit| *unit != 0)
         .collect();
-    String::from_utf16(&units).map_err(|_| MiceError::BadFriendlyName)
+    // A leading byte-order mark is likewise not part of the name. The field is UTF-16LE
+    // by definition, so a BOM says nothing, but gnome-network-displays sends one
+    // (`\u{feff}gnd`, #412) and it rendered on the panel as `miracast/\u{feff}gnd`. Only
+    // a leading one: U+FEFF anywhere else is a zero-width no-break space, and kept.
+    let units = units.strip_prefix(&[0xFEFF]).unwrap_or(&units);
+    String::from_utf16(units).map_err(|_| MiceError::BadFriendlyName)
 }
 
 /// The salted PIN hash of [MS-MICE] §3.1.5.6.1.
@@ -846,6 +851,17 @@ mod tests {
         out.extend_from_slice(&[0x03, 0x00, 0x10]);
         out.extend_from_slice(&FIXTURE_SOURCE_ID);
         out
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_not_part_of_the_name() {
+        // What gnome-network-displays sends in SOURCE_READY (#412): a UTF-16LE BOM, then
+        // the name.
+        let gnd = Bytes::from_static(b"\xff\xfeg\0n\0d\0");
+        assert_eq!(decode_utf16le(&gnd).unwrap(), "gnd");
+        // Inside a name, U+FEFF is a zero-width no-break space, and stays.
+        let inner = Bytes::from_static(b"g\0\xff\xfed\0");
+        assert_eq!(decode_utf16le(&inner).unwrap(), "g\u{feff}d");
     }
 
     #[test]
