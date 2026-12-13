@@ -1125,6 +1125,11 @@
           # minus the driver's own quirks (§7.6), which remain the hardware's to prove.
           miracast-vm = import ./nix/miracast-vm-test.nix { inherit pkgs self; };
 
+          # The other half of D35's bet (#411): a source that sends a GO Negotiation
+          # Request at intent 14 — the Windows shape — instead of joining the running
+          # group, with what it experiences read off its own supplicant's log.
+          miracast-goneg-vm = import ./nix/miracast-goneg-vm-test.nix { inherit pkgs self; };
+
           # FCast end to end between two hosts (#241), driven by the *real*
           # transmitters: the reference terminal sender (the fcast-sender-sdk stack
           # Grayjay embeds, Nix-pinned at the commit the wire fixtures were captured
