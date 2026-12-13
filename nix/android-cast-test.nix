@@ -153,10 +153,12 @@ let
     # Some boots lose the emulator's modem simulator during the RIL's first probe and
     # never get it back, and eth0 comes from the RIL, so that emulator can never reach
     # the segment (#387: 1 boot in 12 locally). The drive detects that before anything
-    # Cast-related runs and exits 75; only that status gets a fresh emulator. Any other
-    # failure is final, so this cannot retry a real defect into a pass. `-no-snapshot`
-    # makes every attempt a cold boot, and castaway keeps running across attempts: it
-    # never saw the dead one.
+    # Cast-related runs and exits 75. It exits 75 too when Play Services' Cast scanner
+    # never starts, however often the picker is reopened (#455). That is decided before
+    # any mDNS query exists for castaway to answer. Only that status gets a fresh
+    # emulator. Any other failure is final, so this cannot retry a real defect into a
+    # pass. `-no-snapshot` makes every attempt a cold boot, and castaway keeps running
+    # across attempts: it never saw the dead one.
     attempt=1
     while :; do
       echo "== driving the phone"

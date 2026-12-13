@@ -62,6 +62,45 @@ class ModemLost(Exception):
     """The emulator's modem simulator stopped answering, so eth0 never comes up."""
 
 
+# How long after the picker opens Play Services' Cast scanner has to say it started,
+# and how many times the picker is opened before the boot is given up on (#455).
+#
+# On a boot where it works, `DiscoveryManager` logs its `Filter criteria` about 5 s after
+# the picker opens (07:19:20 to 07:19:25 on the 2026-12-11 local run), and the row
+# follows within a second. On run 49092349419 it never logged it. The pcap shows the
+# guest sending no `_googlecast` query in 240 s, while its own `_adb` mDNS crossed the
+# same tap. So no scan ran, and no answer of ours was ever asked for. Thirty seconds is
+# six times the healthy figure. Waiting longer bought nothing on any failure seen.
+SCAN_START_SECONDS = 30
+PICKER_OPENS = 2
+
+
+class ScannerNeverStarted(Exception):
+    """Play Services never started its Cast scan, however often the picker opened."""
+
+
+def scan_started(discovery_log):
+    """Whether `logcat -s DiscoveryManager` shows the Cast scanner starting.
+
+    `Filter criteria(<app ids>) scannerFlags(<n>)` is the line DiscoveryManager writes
+    as it starts a scan for the given receiver app IDs. Every scan that went on to list
+    a receiver logged one first. It is written before any packet is sent, so whether it
+    appears depends on nothing castaway does.
+
+    Pure over the log text, like `modem_lost`.
+    """
+    return "Filter criteria(" in discovery_log
+
+
+def discovery_log_since(since):
+    """`DiscoveryManager`'s log from the guest-clock time `since` on.
+
+    `-T` takes the guest's own `MM-DD hh:mm:ss.mmm`, which has a space in it, and
+    `adb shell` joins its arguments unescaped, so the inner quotes are the shell's.
+    """
+    return shell("logcat", "-d", "-s", "DiscoveryManager", "-T", f"'{since}'")[1]
+
+
 def modem_lost(ril_log):
     """Whether the RIL's log ends in `MODEM_REOPEN_FAILURES` failed opens in a row.
 
@@ -278,7 +317,26 @@ def main():
     # The sender: Android's own system Cast picker. This is the surface #226 was
     # invisible on — GMS filters it by the DNS-SD sub-types in the mDNS answer, so
     # "the row exists" is the assertion that the advertisement is right.
-    shell("am", "start", "-a", "android.settings.CAST_SETTINGS")
+    #
+    # Opened under a watch for the scanner starting, because on some boots it never does
+    # (#455). Each open is timestamped from the guest's clock, so a scan from an earlier
+    # open does not count for a later one.
+    for opened in range(1, PICKER_OPENS + 1):
+        # Quoted for the guest's shell, as in `discovery_log_since`: the format has a space.
+        since = shell("date", "'+%m-%d %H:%M:%S.000'")[1].strip()
+        shell("am", "force-stop", "com.android.settings")
+        shell("am", "start", "-a", "android.settings.CAST_SETTINGS")
+        try:
+            wait_for(
+                f"Play Services' Cast scan to start (picker open {opened} of {PICKER_OPENS})",
+                lambda since=since: scan_started(discovery_log_since(since)),
+                SCAN_START_SECONDS,
+            )
+            break
+        except SystemExit as timed_out:
+            print(f"  {timed_out}", flush=True)
+    else:
+        raise ScannerNeverStarted
 
     def receiver_row():
         return find_node(ui_dump(), RECEIVER_NAME)
@@ -414,6 +472,15 @@ if __name__ == "__main__":
             "EMULATOR UNUSABLE: the RIL lost the emulator's modem simulator and has failed "
             f"to reopen it {MODEM_REOPEN_FAILURES} times in a row, so eth0 will never be "
             "configured (#387). Nothing Cast-related has run yet.",
+            flush=True,
+        )
+        sys.exit(EMULATOR_UNUSABLE)
+    except ScannerNeverStarted:
+        print(
+            f"EMULATOR UNUSABLE: the Cast picker was opened {PICKER_OPENS} times and Play "
+            f"Services' scanner never started, within {SCAN_START_SECONDS}s of any of "
+            "them, so no Cast query was ever sent (#455). Nothing castaway does is "
+            "involved in that.",
             flush=True,
         )
         sys.exit(EMULATOR_UNUSABLE)
