@@ -313,6 +313,11 @@ required-features = ["render"]
 name = "screen_preview"
 required-features = ["render"]
 
+# The QR pairing card (#248), for the same reason as its siblings above.
+[[example]]
+name = "qr_preview"
+required-features = ["render"]
+
 # Regenerates the checked-in window/desktop icon rasters from
 # assets/brand/castaway-icon.svg — the artifacts are committed, so this only
 # needs re-running when the artwork changes.

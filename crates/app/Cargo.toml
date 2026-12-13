@@ -12,6 +12,13 @@ default-run = "castaway"
 name = "castaway"
 path = "src/main.rs"
 
+# Decodes through `pipeline::audio_decode`, which only exists with `audio`. Without the
+# declaration `cargo check --no-default-features --all-targets` fails on it, and that is
+# the configuration `checks.feature-configs` compiles (#377).
+[[example]]
+name = "decode_capture"
+required-features = ["audio"]
+
 [dependencies]
 castaway-core.workspace = true
 castaway-paths.workspace = true
