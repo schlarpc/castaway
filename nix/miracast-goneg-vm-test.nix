@@ -238,13 +238,14 @@ pkgs.testers.runNixOSTest {
         wpa = machine.succeed("journalctl -u castaway-wpa --no-pager -o cat")
         assert "WPS-ENROLLEE-SEEN" not in wpa, wpa
         assert "AP-STA-CONNECTED" not in wpa, wpa
-        # And the sink said nothing that tells any of this apart from a join: still
-        # running, and not one Miracast warning about a source that just failed to
-        # connect to it.
+        # And the sink said so: still running, and exactly one Miracast warning, the one
+        # that names this failure. It used to log only the line a successful join logs.
         machine.succeed("systemctl is-active castaway.service")
-        machine.fail(
-            "journalctl -u castaway --no-pager | grep proto_miracast | grep -E -q ' (WARN|ERROR) '"
-        )
+        warnings = machine.succeed(
+            "journalctl -u castaway --no-pager | grep proto_miracast "
+            "| grep -E ' (WARN|ERROR) ' || true"
+        ).strip().splitlines()
+        assert len(warnings) == 1 and "asked to negotiate a P2P group" in warnings[0], warnings
 
     with subtest("the group survived: the same source, joining, is served"):
         # What this bench cannot settle is whether Windows falls back to joining. What it

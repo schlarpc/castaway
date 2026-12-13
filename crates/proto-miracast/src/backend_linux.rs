@@ -612,7 +612,17 @@ impl castaway_core::MiracastBackend for LinuxMiracastBackend {
                     // "not ready", the peer waits for us to negotiate, and arming the
                     // registrar does not do that — the PBC lapses unused and the peer
                     // gives up after 120 s, while this line logs as if it had joined.
-                    // What to do instead is a D35 question, not a one-line fix.
+                    // What to do instead is a D35 question, not a one-line fix. Until it
+                    // is answered, say so: an operator reading this log is otherwise told
+                    // a session is starting by the one line that means it will not.
+                    if matches!(event, WpaEvent::GoNegRequest { .. }) {
+                        warn!(
+                            %peer,
+                            "a source asked to negotiate a P2P group; this sink is already \
+                             the group owner and does not negotiate (D35), so that source \
+                             will time out unless it falls back to joining (#411)"
+                        );
+                    }
                     info!(%peer, "authorising push-button enrolment");
                     // On the group socket when there is one: WPS for a GO runs on the
                     // group interface's registrar, and the parent would `OK` a PBC that
