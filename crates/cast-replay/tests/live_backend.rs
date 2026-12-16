@@ -41,6 +41,12 @@ use cast_replay::{CredentialOrigin, HashAlgo, Identity, ReplayConfig, ReplayProv
 async fn the_backend_serves_a_usable_credential() {
     let provider = ReplayProvider::resolve(ReplayConfig {
         network: true,
+        // Only CKS, as the AirServer test below pins only AirServer. With the default
+        // order, a live CRL that revokes the CKS identity makes resolution skip it and
+        // answer from AirServer, so this test reported "fell back to the table" (origin
+        // AirServerLive, 2026-12-07 and -15) about a backend it never reached.
+        // Revocation is `examples/crl_check`'s to report; this test is the backend's.
+        identity_order: vec![Identity::Cks],
         // No cache: a cached credential would satisfy the resolve without ever
         // touching the network, which is the opposite of what this is checking.
         cache_path: None,
@@ -158,6 +164,44 @@ async fn the_airserver_endpoint_serves_a_usable_credential() {
         credential.window().end_unix(),
         credential.origin()
     );
+}
+
+/// The question the CKS test used to answer by accident: does the CRL Chrome fetches
+/// revoke either identity we present? Asked once per identity, as `examples/crl_check`
+/// asks it, so a revocation reds the weekly run under its own name rather than as a
+/// backend failure.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires network access to a third-party endpoint"]
+async fn the_live_crl_revokes_neither_identity() {
+    let raw = cast_replay::crl::fetch_blocking(std::time::Duration::from_secs(20))
+        .expect("fetching the live Cast CRL");
+    let crl = cast_replay::CastCrl::parse(&raw).expect("the live Cast CRL parses");
+
+    let mut revoked = Vec::new();
+    for identity in [Identity::Cks, Identity::AirServer] {
+        let dir = tempfile::tempdir().expect("a temp dir for the fetched database");
+        let provider = ReplayProvider::resolve(ReplayConfig {
+            identity_order: vec![identity],
+            cache_path: None,
+            airserver_db_path: Some(dir.path().join("airserver.sqlite")),
+            crl_cache_path: None,
+            ..ReplayConfig::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("resolving the {identity} identity: {e}"));
+        let auth = provider.current();
+        let credential = auth.credential();
+        let mut chain: Vec<&[u8]> = vec![credential.device_cert_der()];
+        chain.extend(credential.intermediates_der().iter().map(Vec::as_slice));
+        match crl
+            .revokes(&cast_replay::roots::with_anchor(&chain))
+            .unwrap_or_else(|e| panic!("checking the {identity} chain against the CRL: {e}"))
+        {
+            None => eprintln!("{identity}: not revoked"),
+            Some(revocation) => revoked.push(format!("{identity}: {revocation:?}")),
+        }
+    }
+    assert!(revoked.is_empty(), "the live Cast CRL revokes: {revoked:?}");
 }
 
 /// RSASSA-PKCS1-v1_5 over SHA-256, with the device certificate's public key.
