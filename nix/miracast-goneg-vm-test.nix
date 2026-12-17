@@ -250,13 +250,44 @@ pkgs.testers.runNixOSTest {
     with subtest("the group survived: the same source, joining, is served"):
         # What this bench cannot settle is whether Windows falls back to joining. What it
         # can settle is that nothing in the episode above stands in the way if it does.
+        #
+        # A *fresh* sighting, not just a listing. The source's entry for the sink dates
+        # from the first find, two minutes ago, and was only kept alive by the
+        # negotiation that just failed; `p2p_peers` lists it at once, so waiting on the
+        # listing let the join go out before the new find had heard the sink again. Two
+        # of six scheduled runs (2026-12-15, -16) then saw the sink authorise the
+        # enrolment and the source never start WPS. `age=` is seconds since last heard.
         machine.succeed(f"{wcli} p2p_find")
-        machine.wait_until_succeeds(f"{wcli} p2p_peers | grep -q {peer}", timeout=60)
-        machine.succeed(f"{wcli} p2p_connect {peer} pbc join")
-        group_iface = machine.wait_until_succeeds(
-            "ip netns exec wfdsource ip -o link | grep -o 'p2p-wlan1-[0-9]*' | head -n1",
-            timeout=90,
-        ).strip()
+        machine.wait_until_succeeds(
+            f"{wcli} p2p_peer {peer} | grep -Eq '^age=[0-2]$'", timeout=60
+        )
+
+        def joined():
+            """The source's group interface, or None after 45 s."""
+            machine.succeed(f"{wcli} p2p_connect {peer} pbc join")
+            try:
+                return machine.wait_until_succeeds(
+                    "ip netns exec wfdsource ip -o link | grep -o 'p2p-wlan1-[0-9]*' | head -n1",
+                    timeout=45,
+                ).strip()
+            except Exception:
+                # The source's own log is the only witness to why; the sink's side of
+                # a stalled join looks identical to a good one. Print it before
+                # anything else happens to it.
+                print(machine.succeed("tail -n 200 /tmp/sender-wpa.log"))
+                return None
+
+        # One retry, from a cancelled state, so a source-side stall is recorded in the log
+        # above rather than ending the run; a second stall still fails.
+        group_iface = joined()
+        if group_iface is None:
+            machine.succeed(f"{wcli} p2p_cancel || true")
+            machine.succeed(f"{wcli} p2p_find")
+            machine.wait_until_succeeds(
+                f"{wcli} p2p_peer {peer} | grep -Eq '^age=[0-2]$'", timeout=60
+            )
+            group_iface = joined()
+        assert group_iface, "the source never brought up a group interface, twice"
         machine.wait_until_succeeds(
             f"wpa_cli -p /run/wpa_supplicant-sender -i {group_iface} status "
             "| grep -q wpa_state=COMPLETED",
