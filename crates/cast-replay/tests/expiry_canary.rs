@@ -34,7 +34,7 @@ fn today_unix() -> i64 {
 }
 
 #[test]
-fn cks_table_has_at_least_a_quarter_of_runway_left() {
+fn cks_table_has_at_least_a_month_of_runway_left() {
     let now = today_unix();
     let days = days_until(CksTable::HORIZON_UNIX, now);
     assert!(
@@ -53,7 +53,7 @@ fn cks_table_has_at_least_a_quarter_of_runway_left() {
 }
 
 #[test]
-fn airserver_table_has_at_least_a_quarter_of_runway_left() {
+fn airserver_table_has_at_least_a_month_of_runway_left() {
     let now = today_unix();
     let days = days_until(AirServerTable::HORIZON_UNIX, now);
     assert!(

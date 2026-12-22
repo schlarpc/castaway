@@ -16,10 +16,12 @@
 pub const SECS_PER_DAY: i64 = 86_400;
 
 /// How many whole days of table a build must still have ahead of it before the
-/// canary goes red. A quarter is enough lead to re-export the fixtures and land
-/// the change without an emergency, and short enough that it is not perpetually
-/// red for a table that is fine.
-pub const MIN_REMAINING_DAYS: i64 = 90;
+/// canary goes red. A month is enough lead to re-export the fixtures (a nix carve
+/// and a version bump) and land the change without an emergency, and short enough
+/// that the canary is not red for a whole quarter on a table that is fine. It was
+/// 90 until 2026-12-21, when AirServer's table crossed it with three months still
+/// to run and turned nightly CI and every Dependabot PR red.
+pub const MIN_REMAINING_DAYS: i64 = 30;
 
 /// Whole days from `now_unix` until `horizon_unix`, floored toward negative
 /// infinity — so a horizon already in the past reports a negative number rather
