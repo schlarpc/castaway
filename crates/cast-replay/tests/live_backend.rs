@@ -45,11 +45,15 @@ async fn the_backend_serves_a_usable_credential() {
         // order, a live CRL that revokes the CKS identity makes resolution skip it and
         // answer from AirServer, so this test reported "fell back to the table" (origin
         // AirServerLive, 2026-12-07 and -15) about a backend it never reached.
-        // Revocation is `examples/crl_check`'s to report; this test is the backend's.
+        // Revocation is the CRL test's to report; this test is the backend's.
         identity_order: vec![Identity::Cks],
         // No cache: a cached credential would satisfy the resolve without ever
         // touching the network, which is the opposite of what this is checking.
         cache_path: None,
+        // No CRL either: since #476 a revoked backend credential is stepped over for
+        // the CKS table, so a CRL here would report the backend as unreachable when it
+        // answered fine. Whether it is revoked is the CRL test's question, below.
+        crl_cache_path: None,
         ..ReplayConfig::default()
     })
     .await
@@ -167,41 +171,104 @@ async fn the_airserver_endpoint_serves_a_usable_credential() {
 }
 
 /// The question the CKS test used to answer by accident: does the CRL Chrome fetches
-/// revoke either identity we present? Asked once per identity, as `examples/crl_check`
-/// asks it, so a revocation reds the weekly run under its own name rather than as a
-/// backend failure.
+/// revoke what we present? Asked per identity *and per source*, because an identity's
+/// sources are not one device: since December 2026 the CKS backend serves `X752T`,
+/// which the CRL revokes, while the table carved from AirReceiver 5.1.8 is `RYW0O`,
+/// which it does not (#476).
+///
+/// Every source is logged with its device certificate's subject and SPKI hash, so a
+/// backend that swaps identities shows up by name rather than as an anonymous
+/// `PublicKey { index }`. The test fails when an identity, resolved the way the panel
+/// resolves it — CRL in hand, preferring an unrevoked source — still ends up
+/// presenting a revoked chain, or when a checked-in table is revoked: the table is
+/// the offline floor, and a revoked floor needs a re-carve. A revoked *live* source
+/// with a clean table behind it is logged, not failed; the resolver steps over it.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires network access to a third-party endpoint"]
-async fn the_live_crl_revokes_neither_identity() {
+async fn the_live_crl_leaves_every_identity_an_unrevoked_source() {
     let raw = cast_replay::crl::fetch_blocking(std::time::Duration::from_secs(20))
         .expect("fetching the live Cast CRL");
     let crl = cast_replay::CastCrl::parse(&raw).expect("the live Cast CRL parses");
+    let revokes = |credential: &cast_replay::CastCredential, what: &str| {
+        let mut chain: Vec<&[u8]> = vec![credential.device_cert_der()];
+        chain.extend(credential.intermediates_der().iter().map(Vec::as_slice));
+        crl.revokes(&cast_replay::roots::with_anchor(&chain))
+            .unwrap_or_else(|e| panic!("checking the {what} chain against the CRL: {e}"))
+    };
 
-    let mut revoked = Vec::new();
+    let mut failures = Vec::new();
     for identity in [Identity::Cks, Identity::AirServer] {
-        let dir = tempfile::tempdir().expect("a temp dir for the fetched database");
+        // Each source on its own, with no CRL in the resolver so nothing is skipped.
+        for network in [true, false] {
+            let dir = tempfile::tempdir().expect("a temp dir for the fetched database");
+            let provider = ReplayProvider::resolve(ReplayConfig {
+                identity_order: vec![identity],
+                network,
+                cache_path: None,
+                airserver_db_path: Some(dir.path().join("airserver.sqlite")),
+                crl_cache_path: None,
+                ..ReplayConfig::default()
+            })
+            .await
+            .unwrap_or_else(|e| panic!("resolving the {identity} identity: {e}"));
+            let auth = provider.current();
+            let credential = auth.credential();
+            let what = format!("{identity} via {}", credential.origin());
+            let verdict = revokes(credential, &what);
+            eprintln!(
+                "{what}: device {}, {}",
+                describe(credential.device_cert_der()),
+                verdict
+                    .as_ref()
+                    .map_or_else(|| "not revoked".to_owned(), |r| format!("REVOKED ({r:?})"))
+            );
+            let is_table = matches!(
+                credential.origin(),
+                CredentialOrigin::CksTable { .. } | CredentialOrigin::AirServerTable { .. }
+            );
+            if is_table {
+                if let Some(revocation) = verdict {
+                    failures.push(format!(
+                        "{what}: the checked-in table is revoked: {revocation:?}"
+                    ));
+                }
+            }
+        }
+
+        // And as the panel resolves it: CRL fetched first, unrevoked preferred.
+        let dir = tempfile::tempdir().expect("a temp dir for the fetched database and CRL");
         let provider = ReplayProvider::resolve(ReplayConfig {
             identity_order: vec![identity],
             cache_path: None,
             airserver_db_path: Some(dir.path().join("airserver.sqlite")),
-            crl_cache_path: None,
+            crl_cache_path: Some(dir.path().join("crl.bin")),
             ..ReplayConfig::default()
         })
         .await
-        .unwrap_or_else(|e| panic!("resolving the {identity} identity: {e}"));
+        .unwrap_or_else(|e| panic!("resolving the {identity} identity against the CRL: {e}"));
         let auth = provider.current();
-        let credential = auth.credential();
-        let mut chain: Vec<&[u8]> = vec![credential.device_cert_der()];
-        chain.extend(credential.intermediates_der().iter().map(Vec::as_slice));
-        match crl
-            .revokes(&cast_replay::roots::with_anchor(&chain))
-            .unwrap_or_else(|e| panic!("checking the {identity} chain against the CRL: {e}"))
-        {
-            None => eprintln!("{identity}: not revoked"),
-            Some(revocation) => revoked.push(format!("{identity}: {revocation:?}")),
+        let what = format!(
+            "{identity} as resolved (via {})",
+            auth.credential().origin()
+        );
+        if let Some(revocation) = revokes(auth.credential(), &what) {
+            failures.push(format!("{what}: presents a revoked chain: {revocation:?}"));
+        } else {
+            eprintln!("{what}: not revoked");
         }
     }
-    assert!(revoked.is_empty(), "the live Cast CRL revokes: {revoked:?}");
+    assert!(failures.is_empty(), "the live Cast CRL: {failures:#?}");
+}
+
+/// A device certificate's subject and `SHA-256(SubjectPublicKeyInfo)` — the hash the
+/// CRL lists — for the log.
+fn describe(device_cert_der: &[u8]) -> String {
+    use sha2::Digest as _;
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(device_cert_der).expect("device certificate parses");
+    let spki = sha2::Sha256::digest(cert.tbs_certificate.subject_pki.raw);
+    let hex: String = spki.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{} (SPKI sha256 {hex})", cert.subject())
 }
 
 /// RSASSA-PKCS1-v1_5 over SHA-256, with the device certificate's public key.

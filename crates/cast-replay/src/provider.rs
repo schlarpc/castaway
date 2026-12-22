@@ -16,6 +16,11 @@
 //! 3. **The checked-in tables**, in the order [`ReplayConfig::identity_order`] names,
 //!    taking the first that covers the instant wanted.
 //!
+//! Revocation is judged per *source*, not per identity: the CKS backend and the CKS
+//! table are different devices (since December 2026 the backend's is revoked and the
+//! table's is not), so a revoked cache or backend answer steps down to the next CKS
+//! source before CKS as a whole is given up (#476).
+//!
 //! Across identities, revocation outranks that order. Every candidate must be inside
 //! its window — outside it, nothing works at all — and among those,
 //! [`Resolver::resolve_preferring_unrevoked`] takes one the CRL does not name before
@@ -588,7 +593,7 @@ impl Resolver {
         let mut last = None;
         for identity in &self.config.identity_order {
             let attempt = match identity {
-                Identity::Cks => self.resolve_cks(now_local, now).await,
+                Identity::Cks => self.resolve_cks(now_local, now, avoid).await,
                 Identity::AirServer => self.resolve_airserver(now_local, now).await,
             };
             match attempt {
@@ -618,7 +623,30 @@ impl Resolver {
     }
 
     /// CKS: the JSON credential cache, then the backend, then the table.
-    async fn resolve_cks(&self, now_local: i64, now: i64) -> Result<CastCredential, ReplayError> {
+    ///
+    /// With `avoid` set, each *source* is checked against the CRL in turn, not just
+    /// whichever answered first. The three are not one identity: since December 2026
+    /// the backend serves a device (`X752T`) the CRL revokes while the table carved
+    /// from 5.1.8 (`RYW0O`) is clean, and checking only the first answer made
+    /// [`Self::resolve_pass`] abandon CKS wholesale and never reach the table (#476).
+    async fn resolve_cks(
+        &self,
+        now_local: i64,
+        now: i64,
+        avoid: Option<&CastCrl>,
+    ) -> Result<CastCredential, ReplayError> {
+        let unrevoked = |credential: &CastCredential, source: &str| {
+            let reason = avoid.and_then(|crl| revoked_by(crl, credential));
+            if let Some(reason) = &reason {
+                warn!(
+                    source,
+                    %reason,
+                    "the published Cast CRL revokes this CKS credential; trying the next source"
+                );
+            }
+            reason.is_none()
+        };
+
         if let Some(path) = &self.config.cache_path {
             // `std::fs::read` plus a JSON parse and a PEM decode — small, but filesystem
             // work on a runtime worker all the same (ground rule 4).
@@ -630,8 +658,10 @@ impl Resolver {
                 });
             match loaded {
                 Ok(Some(cached)) if cached.valid_at(now) => {
-                    debug!("using the cached CKS credential");
-                    return Ok(cached);
+                    if unrevoked(&cached, "cache") {
+                        debug!("using the cached CKS credential");
+                        return Ok(cached);
+                    }
                 }
                 Ok(Some(_)) => debug!("the cached CKS credential is outside its window"),
                 Ok(None) => {}
@@ -656,7 +686,9 @@ impl Resolver {
                             Ok(Ok(())) => {}
                         }
                     }
-                    return Ok(credential);
+                    if unrevoked(&credential, "backend") {
+                        return Ok(credential);
+                    }
                 }
                 Err(e) => self.back_off(&self.cks_retry_after, now_local, "CKS backend", &e),
             }
@@ -1528,6 +1560,58 @@ mod tests {
         // And the one it fell through to keeps its CRL.
         let paired = pair_with_crl(chosen, Some(&poisoned), at);
         assert!(paired.crl().is_some());
+    }
+
+    /// A revoked CKS *source* is stepped over for the next CKS source, not taken as
+    /// the whole identity being revoked (#476).
+    ///
+    /// The live shape: the backend (and so the cache it fills) holds a device the CRL
+    /// revokes, while the carved table is clean. The cache stands in for the backend
+    /// here — both are checked the same way, and the cache needs no network. Its
+    /// content is a different device than the table's, which is the point.
+    #[tokio::test]
+    #[cfg_attr(
+        not(airserver_identity),
+        ignore = "needs the carved AirServer identity"
+    )]
+    async fn a_revoked_cks_cache_falls_through_to_the_cks_table() {
+        let at = 1_785_300_000;
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cks.json");
+        let stale = crate::AirServerTable::load()
+            .unwrap()
+            .credential_at(at)
+            .unwrap();
+        cache::store(&cache_path, &stale).unwrap();
+
+        let provider = ReplayProvider::resolve(ReplayConfig {
+            network: false,
+            cache_path: Some(cache_path),
+            airserver_db_path: None,
+            crl_cache_path: None,
+            identity_order: vec![Identity::Cks],
+            ..ReplayConfig::default()
+        })
+        .await
+        .unwrap();
+
+        // Baseline: with no CRL the cache wins, as it always has.
+        let plain = provider.resolver.resolve_once(at).await.unwrap();
+        assert_eq!(plain.device_cert_der(), stale.device_cert_der());
+
+        let crl = crate::CastCrl::parse(include_bytes!("../fixtures/cast-crl-latest.bin")).unwrap();
+        let poisoned = crl.also_revoking(crate::CastCrl::spki_hash_of(stale.device_cert_der()));
+        let chosen = provider
+            .resolver
+            .resolve_preferring_unrevoked(at, Some(&poisoned))
+            .await
+            .unwrap();
+        assert!(
+            matches!(chosen.origin(), CredentialOrigin::CksTable { .. }),
+            "a revoked cached CKS credential must fall through to the CKS table, got {}",
+            chosen.origin()
+        );
+        assert!(pair_with_crl(chosen, Some(&poisoned), at).crl().is_some());
     }
 
     /// When every identity is revoked there is nothing to fall through to, so the
